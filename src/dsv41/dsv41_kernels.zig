@@ -371,6 +371,7 @@ pub const DENSE_F32X_SOURCE =
 /// feed: the grid's second threadgroup of a row is the split, so the two run on different cores as two launches did.
 pub const ROUTE_SPLIT_SOURCE = arch_msl.k.ROUTE_SPLIT_SOURCE;
 pub const ROUTE_SPLIT_SLOTS_SOURCE = arch_msl.k.ROUTE_SPLIT_SLOTS_SOURCE;
+pub const SWIFT_PRUNE_SOURCE = arch_msl.k.SWIFT_PRUNE_SOURCE;
 
 var gate_def = Def{ .name = "dsv41_gate", .ins = &.{ "x", "w" }, .outs = &.{"logits"}, .source = GATE_SOURCE };
 
@@ -398,6 +399,7 @@ pub fn gateLogitsNax(sc: *Scope, x: A, w: A) !A {
 var route_def = Def{ .name = "dsv41_route", .ins = &.{ "logits", "bias", "scal" }, .outs = &.{ "idx", "wts" }, .source = ROUTE_SOURCE };
 var route_split_def = Def{ .name = "dsv41_route_split", .ins = &.{ "logits", "bias", "scal", "z", "eps" }, .outs = &.{ "idx", "wts", "pre", "post", "comb" }, .source = ROUTE_SPLIT_SOURCE };
 var route_split_slots_def = Def{ .name = "dsv41_route_split_slots", .ins = &.{ "logits", "bias", "scal", "z", "eps", "map" }, .outs = &.{ "idx", "wts", "pre", "post", "comb", "local" }, .source = ROUTE_SPLIT_SLOTS_SOURCE };
+var swift_prune_def = Def{ .name = "dsv41_swift_prune", .ins = &.{ "idx", "wts", "map", "cfg" }, .outs = &.{ "idx_out", "wts_out", "local_out" }, .source = SWIFT_PRUNE_SOURCE };
 var dense_f32x_def = Def{ .name = "dsv41_dense_f32x", .ins = &.{ "x", "w" }, .outs = &.{"out"}, .source = DENSE_F32X_SOURCE, .header = VEC_LOAD_HEADER };
 
 /// Simdgroups per gate threadgroup: the K-split inside one expert's dot (`SGS` at launch). One expert
@@ -473,6 +475,47 @@ pub fn routeSplitSlots(sc: *Scope, logits: A, bias: A, k: usize, norm: bool, sca
         .{ .shape = &.{ ci(L), ci(k) }, .dt = .int32 },
     }, .{ 2 * tg, L, 1 }, .{ tg, 1, 1 }, &.{ .{ .name = "K", .v = ci(k) }, .{ .name = "NORM", .v = @intFromBool(norm) }, .{ .name = "HC", .v = ci(hc) }, .{ .name = "ITERS", .v = ci(iters) } }, &.{}, &o);
     return .{ .routes = .{ .idx = o[0], .wts = o[1], .local = o[5] }, .split = .{ .pre = o[2], .post = o[3], .comb = o[4] } };
+}
+
+pub const SwiftMapMode = enum(u32) {
+    identity = 0,
+    local = 1,
+    slot_map = 2,
+};
+
+/// Verify-consensus singleton-tail MoE expert pruning ("Swift Routing"): counts global expert IDs in `idx`
+/// (`[R, K]` uint32) across all rows in the batch, keeps ranks `0..min_rank-1` and any expert shared across
+/// `>= 2` rows, prunes remaining singleton tail slots (optionally after kept weight reaches `ratio * w_orig`)
+/// to sentinel `0xffffffffu` with `0.0f` weight, and renormalizes kept weights per row to match the original sum.
+pub fn swiftPrune(
+    sc: *Scope,
+    idx: A,
+    wts: A,
+    map: A,
+    map_mode: SwiftMapMode,
+    n_experts: usize,
+    min_rank: usize,
+    ratio: f32,
+) !Routes {
+    const R = dim(idx, 0);
+    const K = dim(idx, 1);
+    if (R == 0 or K == 0 or K > ROUTE_MAX_K or n_experts == 0 or n_experts > 1024) return error.RouteTooWide;
+    const idx_u32 = try sc.astype(idx, .uint32);
+    const wts_f32 = try sc.astype(wts, .float32);
+    const map_i32 = if (map_mode == .identity) try sc.ints(&.{0}, &.{1}) else try sc.astype(map, .int32);
+    const cfg = try sc.ints(&.{
+        @intCast(min_rank),
+        @bitCast(ratio),
+        @intCast(@backingInt(map_mode)),
+        @intCast(n_experts),
+    }, &.{4});
+    var o: [3]A = undefined;
+    try launch(sc, &swift_prune_def, &.{ idx_u32, wts_f32, map_i32, cfg }, &.{
+        .{ .shape = &.{ ci(R), ci(K) }, .dt = .uint32 },
+        .{ .shape = &.{ ci(R), ci(K) }, .dt = .float32 },
+        .{ .shape = &.{ ci(R), ci(K) }, .dt = .uint32 },
+    }, .{ 32, 1, 1 }, .{ 32, 1, 1 }, &.{}, &.{}, &o);
+    return .{ .idx = o[0], .wts = o[1], .local = o[2] };
 }
 
 /// `sparse_select.topkSplits`.

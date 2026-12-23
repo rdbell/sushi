@@ -32,6 +32,12 @@ const recipe_env = [_][*:0]const u8{
     "SUSHI_DSV41_M5U_MARKOV_CAP",
     "SUSHI_DSV41_M5U_MARKOV_TGS",
     "SUSHI_DSV41_M5U_WO_PAIR",
+    "SUSHI_DSV41_SWIFT_PRUNE",
+    "SUSHI_DSV41_SWIFT_RATIO",
+    "SUSHI_DSV41_SWIFT_MIN_RANK",
+    "SUSHI_DSV41_SWIFT_MIN_ROWS",
+    "SUSHI_DSV41_SWIFT_MAX_ROWS",
+    "SUSHI_DSV41_SWIFT_MIN_LAYER",
 };
 
 /// What a DeepSeek load's pipeline manifest is keyed by: the pack geometry, quant/tile layout, residency, expert drop,
