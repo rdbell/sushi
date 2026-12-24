@@ -892,22 +892,42 @@ fn captureDflash2Tap(
     r: *model.Request,
     streams: Arr,
     pending: *?wide.PendingWrite,
+    block_idx: usize,
+    n_blocks: usize,
     tap_idx: usize,
     n_targets: u8,
-) !void {
+) !Arr {
     try flushPendingStreams(streams, pending, m.config.wide_res.max_forget);
-    const final: wide.Read = .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps };
-    const tap = try wide.wideResidualReadout(streams, final);
+    // Exact TensorFold `tap_mode = "block_readout"` contract:
+    // - for `block_idx < last`: next block's `x_mixer` (`RMSNorm(sigmoid(next.read_logit) @ streams, next.attention_norm)`)
+    // - for `block_idx == last`: `h_final` (`RMSNorm(sigmoid(m.weights.read_logit) @ streams, m.weights.norm)`)
+    const is_last = block_idx + 1 == n_blocks;
+    const tap_read: wide.Read = if (is_last)
+        .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps }
+    else blk: {
+        const nxt = &m.weights.blocks[block_idx + 1];
+        break :blk .{ .logits = nxt.attention_connection.read_logit, .weight = nxt.attention_norm, .eps = m.config.norm_eps };
+    };
+    const tap = try wide.wideResidualReadout(streams, tap_read);
     errdefer api.free(tap);
+    const ret = if (is_last) try api.retain(tap) else api.none;
+    errdefer api.free(ret);
     if (r.verify) |*v| {
         api.free(v.dflash2_taps_seq[tap_idx]);
         v.dflash2_taps_seq[tap_idx] = tap;
         v.dflash2_n_targets = n_targets;
     } else {
-        api.free(r.dflash2.pending_taps[tap_idx]);
-        r.dflash2.pending_taps[tap_idx] = tap;
+        if (r.dflash2.pending_taps[tap_idx].ctx != null) {
+            const merged = try api.concat(&.{ r.dflash2.pending_taps[tap_idx], tap }, 0);
+            api.free(r.dflash2.pending_taps[tap_idx]);
+            api.free(tap);
+            r.dflash2.pending_taps[tap_idx] = merged;
+        } else {
+            r.dflash2.pending_taps[tap_idx] = tap;
+        }
         r.dflash2.n_targets = n_targets;
     }
+    return ret;
 }
 
 fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: Arr, sink: anytype) !Arr {
@@ -941,11 +961,10 @@ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: A
         if (groups == null) {
             if (m.dflash2) |df| {
                 if (df.config.targetTapIndex(block_idx)) |ti| {
-                    try captureDflash2Tap(m, r, streams, &pending, ti, df.config.n_target_layers);
-                    if (block_idx + 1 == layers.len) {
-                        const tap_arr = if (r.verify) |*v| v.dflash2_taps_seq[ti] else r.dflash2.pending_taps[ti];
+                    const last_tap = try captureDflash2Tap(m, r, streams, &pending, block_idx, layers.len, ti, df.config.n_target_layers);
+                    if (last_tap.ctx != null) {
                         api.free(last_block_tap);
-                        last_block_tap = try api.retain(tap_arr);
+                        last_block_tap = last_tap;
                     }
                 }
             }
