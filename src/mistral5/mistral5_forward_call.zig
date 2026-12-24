@@ -76,6 +76,7 @@ pub const Sigs = struct {
     pub const modelServedWarmEnd = fn (*ModelOpaque) void;
     pub const modelMtpEnabled = fn (*const ModelOpaque) bool;
     pub const modelDflash2Enabled = fn (*const ModelOpaque) bool;
+    pub const modelDflash2IngestPending = fn (*ModelOpaque, *Request) anyerror!void;
     pub const offloadAllocSlot = fn (*OffloadRuntimeOpaque) anyerror!u8;
     pub const offloadFreeSlot = fn (*OffloadRuntimeOpaque, u8) void;
     pub const offloadClearRows = fn (*OffloadRuntimeOpaque, u8, u8, usize, usize) anyerror!void;
@@ -214,6 +215,9 @@ pub fn modelMtpEnabled(m: *const ModelOpaque) bool {
 }
 pub fn modelDflash2Enabled(m: *const ModelOpaque) bool {
     return call("modelDflash2Enabled", .{m});
+}
+pub fn modelDflash2IngestPending(m: *ModelOpaque, r: *Request) anyerror!void {
+    return call("modelDflash2IngestPending", .{ m, r });
 }
 pub fn setDflash2Dir(dir: []const u8) bool {
     return callPolicy("setDflash2Dir", .{dir});

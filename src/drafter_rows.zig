@@ -1152,24 +1152,24 @@ test "issue #1147: streamed SoloCost 5-sample median rejects SSD-miss spikes and
     try testing.expectEqual(@as(usize, 0), clamped_rounds);
 }
 
-test "drafter rows: DFlash2 parallel block-16 policy never bails on healthy acceptance, adapts 8..16, and bails only under accept_ewma < 0.5" {
+test "drafter rows: DFlash2 parallel block-16 policy adapts EV verify width 2..16, honors pins, and bails only under accept_ewma < 0.5" {
     var p = Policy.initWithPriors(.{}, 15, .{ .plain_ms = 7.8, .step_ms = 0.55, .draft_ms = 2.4 });
     const low_conf: [15]f32 = @splat(-1.0);
-    const hi_conf: [15]f32 = @splat(3.0);
+    const mid_conf = [15]f32{ 3.0, 2.0, 1.0, 0.2, -1.5, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0 };
+    const hi_conf: [15]f32 = @splat(6.0);
 
-    // 1. Healthy warm context (~2.5-6 accepted/round): NEVER bails to plain, adapts verify width 12..16.
+    // 1. Healthy warm context: NEVER bails to plain; EV-optimal width stays tight on dead tails (>= 2),
+    //    adapts to intermediate width on decaying conf, and opens to full 16 on strong chains.
     for (0..20) |_| {
         try testing.expectEqual(spec_cost_gate.Action.round, p.dflash2Next());
-        const r = p.dflash2VerifyRows(&low_conf, 16, null);
-        try testing.expect(r >= 12 and r <= 16);
+        const r_low = p.dflash2VerifyRows(&low_conf, 16, null);
+        try testing.expect(r_low >= 2 and r_low <= 4);
+        const r_mid = p.dflash2VerifyRows(&mid_conf, 16, null);
+        try testing.expect(r_mid >= 4 and r_mid <= 8);
+        try testing.expectEqual(@as(usize, 16), p.dflash2VerifyRows(&hi_conf, 16, null));
         p.dflash2ObserveRound(3);
     }
     try testing.expect(!p.dflash2ShouldBailPlain());
-
-    // High acceptance (>= 4.0 EWMA) opens full 16-row block verify even on moderate conf.
-    for (0..15) |_| p.dflash2ObserveRound(6);
-    try testing.expectEqual(@as(usize, 16), p.dflash2VerifyRows(&low_conf, 16, null));
-    try testing.expectEqual(@as(usize, 16), p.dflash2VerifyRows(&hi_conf, 16, null));
 
     // Explicit SUSHI_M5_DFLASH2_BLOCK pin is honored directly.
     try testing.expectEqual(@as(usize, 8), p.dflash2VerifyRows(&hi_conf, 16, 8));

@@ -1333,6 +1333,23 @@ pub const SSMCheckpoint = struct {
     /// importing arch or TP modules.
     tp_snap_id: u64 = 0,
     tp_snap_hooks: ?*const TpSnapHooks = null,
+    /// Optional RAM-only external drafter KV snapshots (e.g. Mistral 5 DFlash2 `[1, n_kv, pos, hd]`
+    /// BF16 K/V pairs per draft layer). Omitted from SSD files, dropped on `leanCheckpoint` (borrowed
+    /// from the newer row holder), refcount-shared by `shareSsmCheckpoint`, billed by
+    /// `ssmCheckpointBytes`, and freed by `release`/`deinit`.
+    dflash2_kv: []DFlash2KvSnapshot = &.{},
+
+    pub const DFlash2KvSnapshot = struct {
+        k: mlx.mlx_array = .{ .ctx = null },
+        v: mlx.mlx_array = .{ .ctx = null },
+
+        pub fn deinit(self: *DFlash2KvSnapshot) void {
+            if (self.k.ctx != null) _ = mlx.mlx_array_free(self.k);
+            if (self.v.ctx != null) _ = mlx.mlx_array_free(self.v);
+            self.k = .{ .ctx = null };
+            self.v = .{ .ctx = null };
+        }
+    };
 
     pub const TpSnapHooks = struct {
         retain: *const fn (snap_id: u64, is_lean: bool) void,
@@ -1357,6 +1374,7 @@ pub const SSMCheckpoint = struct {
             ssmSnapshotDeinit(l);
             l.initialized = false;
         }
+        for (self.dflash2_kv) |*kv| kv.deinit();
         self.released_layers = self.layers;
         self.layers = &[_]SSMCacheEntrySnapshot{};
     }
@@ -1377,8 +1395,11 @@ pub const SSMCheckpoint = struct {
         for (self.layers) |*l| ssmSnapshotDeinit(l);
         if (self.layers.len > 0) allocator.free(self.layers);
         if (self.released_layers.len > 0) allocator.free(self.released_layers);
+        for (self.dflash2_kv) |*kv| kv.deinit();
+        if (self.dflash2_kv.len > 0) allocator.free(self.dflash2_kv);
         self.layers = &[_]SSMCacheEntrySnapshot{};
         self.released_layers = &[_]SSMCacheEntrySnapshot{};
+        self.dflash2_kv = &[_]DFlash2KvSnapshot{};
         self.pos = 0;
         self.released_bytes = 0;
         self.released = false;
@@ -1648,6 +1669,28 @@ pub fn shareSsmCheckpoint(allocator: std.mem.Allocator, cp: *const SSMCheckpoint
         layers[i] = out;
         built = i + 1;
     }
+    var df_kv: []SSMCheckpoint.DFlash2KvSnapshot = &.{};
+    if (!cp.isReleased() and !cp.lean and cp.dflash2_kv.len > 0) {
+        df_kv = try allocator.alloc(SSMCheckpoint.DFlash2KvSnapshot, cp.dflash2_kv.len);
+        var df_built: usize = 0;
+        errdefer {
+            for (df_kv[0..df_built]) |*kv| kv.deinit();
+            allocator.free(df_kv);
+        }
+        for (cp.dflash2_kv, 0..) |src, i| {
+            var dst: SSMCheckpoint.DFlash2KvSnapshot = .{};
+            if (src.k.ctx != null) {
+                dst.k = mlx.mlx_array_new();
+                _ = mlx.mlx_array_set(&dst.k, src.k);
+            }
+            if (src.v.ctx != null) {
+                dst.v = mlx.mlx_array_new();
+                _ = mlx.mlx_array_set(&dst.v, src.v);
+            }
+            df_kv[i] = dst;
+            df_built = i + 1;
+        }
+    }
     const share_snap_id: u64 = if (cp.isReleased()) 0 else cp.tp_snap_id;
     const share_snap_hooks: ?*const SSMCheckpoint.TpSnapHooks = if (share_snap_id != 0) cp.tp_snap_hooks else null;
     if (share_snap_id != 0) {
@@ -1661,6 +1704,7 @@ pub fn shareSsmCheckpoint(allocator: std.mem.Allocator, cp: *const SSMCheckpoint
         .lean = cp.lean,
         .tp_snap_id = share_snap_id,
         .tp_snap_hooks = share_snap_hooks,
+        .dflash2_kv = df_kv,
     };
 }
 
@@ -1702,6 +1746,11 @@ pub fn ssmCheckpointBytes(cp: *const SSMCheckpoint) u64 {
     var total: u64 = 0;
     for (cp.layers) |l| {
         inline for (.{ l.conv_state, l.ssm_state, l.aux_state, l.qsa_pooled }) |arr| {
+            if (arr.ctx != null) total += @as(u64, mlx.mlx_array_size(arr)) * @as(u64, mlx.mlx_array_itemsize(arr));
+        }
+    }
+    for (cp.dflash2_kv) |kv| {
+        inline for (.{ kv.k, kv.v }) |arr| {
             if (arr.ctx != null) total += @as(u64, mlx.mlx_array_size(arr)) * @as(u64, mlx.mlx_array_itemsize(arr));
         }
     }

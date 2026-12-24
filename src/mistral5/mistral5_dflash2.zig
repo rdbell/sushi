@@ -650,10 +650,10 @@ pub fn buildBlockInputIds(anchor_id: u32, block_size: usize, mask_token_id: u32,
 
 /// Exact visibility predicate for DFlash2 attention over `[ctx_0 .. ctx_{ctx_len-1}, blk_0 .. blk_{B-1}]`.
 ///
-/// DFlash2 sets `is_causal = false`: every query `q_in_block in 0..B-1` attends bidirectionally to
-/// ALL `B` tokens in the current draft block, and to context keys `k_idx < ctx_len` that fall inside
-/// the layer's sliding window (`ctx_len - window <= k_idx < ctx_len`, or all `k_idx < ctx_len` for
-/// `full_attention` where `window == null`).
+/// Matches TensorFold `nc_df2_attend`: `is_causal = false` (every query `q_in_block in 0..B-1`
+/// attends bidirectionally to ALL `B` tokens in the current draft block), and for sliding layers
+/// attends to context keys with `k_idx >= (ctx_len + q_in_block + 1) -| sliding_window` (or all
+/// `k_idx < ctx_len` for `full_attention` where `sliding_window == null`).
 pub fn attentionVisible(
     q_in_block: usize,
     k_idx: usize,
@@ -665,9 +665,9 @@ pub fn attentionVisible(
     if (k_idx >= ctx_len + block_size) return false;
     // Intra-block keys are fully bidirectional (`is_causal = false`).
     if (k_idx >= ctx_len) return true;
-    // Context keys are visible within the layer's window (or unconditionally for full attention).
+    // Context keys obey exact per-query sliding window (`p = ctx_len + q_in_block`).
     if (sliding_window) |win| {
-        const min_ctx = ctx_len -| win;
+        const min_ctx = (ctx_len + q_in_block + 1) -| win;
         return k_idx >= min_ctx;
     }
     return true;
@@ -891,7 +891,7 @@ pub const Runtime = struct {
         defer api.free(q_a);
         const kb_a = try api.zeros(&.{ 1, 2, 4, 16 }, .bfloat16);
         defer api.free(kb_a);
-        const attn_y = try attnFusedLaunch(q_a, dst_k, dst_v, kb_a, kb_a, 2, 0, 1, 0.25);
+        const attn_y = try attnFusedLaunch(q_a, dst_k, dst_v, kb_a, kb_a, 2, 0, 1, 0.25, 0);
         defer api.free(attn_y);
 
         const top_k: c_int = @intCast(@min(cfg.selector_top_k, max_selector_top_k));
@@ -1127,7 +1127,8 @@ pub const Runtime = struct {
 
         // Fused 2-pass BF16 bidirectional GQA Flash-Decoding directly over `layer_kv` + `k_blk/v_blk`
         const has_ctx = ctx_len > 0 and layer_kv.k.ctx != null and layer_kv.v.ctx != null;
-        const win_start: usize = if (has_ctx and cfg.isSliding(layer_idx)) ctx_len -| cfg.sliding_window else 0;
+        const win: usize = if (has_ctx and cfg.isSliding(layer_idx)) cfg.sliding_window else 0;
+        const win_start: usize = if (win > 0) (ctx_len + 1) -| win else 0;
         const vis_ctx: usize = if (has_ctx) ctx_len - win_start else 0;
         const k_total = vis_ctx + cfg.block_size;
         const parts: usize = attnPartitionCount(k_total);
@@ -1135,7 +1136,7 @@ pub const Runtime = struct {
         const k_ctx = if (has_ctx) layer_kv.k else k_blk;
         const v_ctx = if (has_ctx) layer_kv.v else v_blk_4d;
 
-        const ctx_flat = try o.own(try attnFusedLaunch(q_rope, k_ctx, v_ctx, k_blk, v_blk_4d, vis_ctx, win_start, parts, scale));
+        const ctx_flat = try o.own(try attnFusedLaunch(q_rope, k_ctx, v_ctx, k_blk, v_blk_4d, vis_ctx, win_start, parts, scale, win));
         return o.own(try mlp.linear(ctx_flat, aw.o_proj));
     }
 
@@ -1427,6 +1428,7 @@ pub fn attnFusedLaunch(
     k_start: usize,
     parts: usize,
     scale: f32,
+    sliding_window: usize,
 ) !Arr {
     const qsh = api.getShape(q);
     if (qsh.len != 4 or qsh[0] != 1 or qsh[1] <= 0 or qsh[2] <= 0 or qsh[3] <= 0 or qsh[3] > 128 or @rem(qsh[3], 4) != 0)
@@ -1435,13 +1437,14 @@ pub fn attnFusedLaunch(
     const b = qsh[2];
     const hd = qsh[3];
     const p_c: c_int = @intCast(@max(parts, 1));
-    const meta_vals = [4]u32{
+    const meta_vals = [5]u32{
         @intCast(vis_ctx),
         @intCast(k_start),
         @intCast(@max(parts, 1)),
         @bitCast(scale),
+        @intCast(sliding_window),
     };
-    const meta = try api.newData(&meta_vals, &.{4}, .uint32);
+    const meta = try api.newData(&meta_vals, &.{5}, .uint32);
     defer api.free(meta);
 
     var cfg1: api.KernelConfig = .{
@@ -1788,13 +1791,15 @@ test "mistral5 dflash2 block-16 bidirectional attention mask enforces sliding wi
     }
 
     // Context longer than sliding window (ctx_len = 5000):
-    // - Sliding layers (0..3) mask k < 5000 - 4096 = 904, keep [904..5000), and keep all [5000..5016) bidirectionally
+    // - Sliding layers (0..3) enforce exact per-query window `k >= (ctx_len + q + 1) - 4096`:
+    //   q=0 masks k < 905, keeps [905..5000); q=15 masks k < 920, keeps [920..5000); all [5000..5016) visible bidirectionally
     // - Full attention layer (4) keeps all [0..5016) bidirectionally
     const ctx_len: usize = 5000;
     for (0..block_size) |q| {
+        const min_k = ctx_len + q + 1 - window;
         try std.testing.expect(!attentionVisible(q, 0, ctx_len, block_size, window));
-        try std.testing.expect(!attentionVisible(q, 903, ctx_len, block_size, window));
-        try std.testing.expect(attentionVisible(q, 904, ctx_len, block_size, window));
+        try std.testing.expect(!attentionVisible(q, min_k - 1, ctx_len, block_size, window));
+        try std.testing.expect(attentionVisible(q, min_k, ctx_len, block_size, window));
         try std.testing.expect(attentionVisible(q, 4999, ctx_len, block_size, window));
         // Future token inside block (k > q) IS visible (non-causal block diffusion)
         try std.testing.expect(attentionVisible(0, ctx_len + 15, ctx_len, block_size, window));
@@ -1987,8 +1992,7 @@ test "mistral5 dflash2 fused GPU kernels match CPU references (GDC, SwiGLU, KV a
         const cap_len = 16;
         const ctx_len = 10;
         const B = 16;
-        const win_start = 4; // simulate sliding window keeping [4..10) = 6 ctx tokens + 16 block tokens
-        const vis_ctx = ctx_len - win_start;
+        const win_start = 4; // simulate full-window prefix [4..10) = 6 ctx tokens + 16 block tokens
         const scale: f32 = 1.0 / @sqrt(@as(f32, hd));
 
         var rng = std.Random.DefaultPrng.init(202);
@@ -2037,44 +2041,51 @@ test "mistral5 dflash2 fused GPU kernels match CPU references (GDC, SwiGLU, KV a
         try kvAppendLaunch(a1k, a1v, dst_k, dst_v, 0, cap_len);
         try kvAppendLaunch(a2k, a2v, dst_k, dst_v, 6, cap_len);
 
-        // Compare both single-partition (P=1) and multi-partition (P=4) GPU attention against exact CPU FP32 reference
-        for ([_]usize{ 1, 4 }) |parts| {
-            const out_a = try attnFusedLaunch(q_a, dst_k, dst_v, kb_a, vb_a, vis_ctx, win_start, parts, scale);
-            defer api.free(out_a);
-            const got = try api.data(u16, out_a);
-            for (0..n_q) |qh| {
-                const kvh = qh / gqa;
-                for (0..B) |bi| {
-                    var scores: [vis_ctx + B]f32 = undefined;
-                    var max_s: f32 = -std.math.inf(f32);
-                    for (0..vis_ctx + B) |ki| {
-                        var dot: f32 = 0;
+        // Compare both single-partition (P=1) and multi-partition (P=4) GPU attention against exact CPU FP32 reference,
+        // exercising both full attention (win=0) and per-query sliding window (win=7: row 0 starts at k=4, row 15 at k=19 -> k>=ctx_len).
+        for ([_]usize{ 0, 7 }) |win| {
+            const w_start: usize = if (win > 0) (ctx_len + 1) -| win else win_start;
+            const v_ctx: usize = ctx_len - w_start;
+            for ([_]usize{ 1, 4 }) |parts| {
+                const out_a = try attnFusedLaunch(q_a, dst_k, dst_v, kb_a, vb_a, v_ctx, w_start, parts, scale, win);
+                defer api.free(out_a);
+                const got = try api.data(u16, out_a);
+                for (0..n_q) |qh| {
+                    const kvh = qh / gqa;
+                    for (0..B) |bi| {
+                        const abs_lo: usize = if (win > 0) (ctx_len + bi + 1) -| win else w_start;
+                        const row_lo: usize = abs_lo -| w_start;
+                        var scores: [ctx_len + B]f32 = undefined;
+                        var max_s: f32 = -std.math.inf(f32);
+                        for (row_lo..v_ctx + B) |ki| {
+                            var dot: f32 = 0;
+                            for (0..hd) |d| {
+                                const qv = fromBf16(q_bf[(qh * B + bi) * hd + d]);
+                                const kv = if (ki < v_ctx)
+                                    fromBf16(kc_bf[(kvh * ctx_len + w_start + ki) * hd + d])
+                                else
+                                    fromBf16(kb_bf[(kvh * B + (ki - v_ctx)) * hd + d]);
+                                dot += qv * kv;
+                            }
+                            scores[ki] = dot * scale;
+                            if (scores[ki] > max_s) max_s = scores[ki];
+                        }
+                        var sum_e: f32 = 0;
+                        for (row_lo..v_ctx + B) |ki| {
+                            scores[ki] = @exp(scores[ki] - max_s);
+                            sum_e += scores[ki];
+                        }
                         for (0..hd) |d| {
-                            const qv = fromBf16(q_bf[(qh * B + bi) * hd + d]);
-                            const kv = if (ki < vis_ctx)
-                                fromBf16(kc_bf[(kvh * ctx_len + win_start + ki) * hd + d])
-                            else
-                                fromBf16(kb_bf[(kvh * B + (ki - vis_ctx)) * hd + d]);
-                            dot += qv * kv;
+                            var acc: f32 = 0;
+                            for (row_lo..v_ctx + B) |ki| {
+                                const vv = if (ki < v_ctx)
+                                    fromBf16(vc_bf[(kvh * ctx_len + w_start + ki) * hd + d])
+                                else
+                                    fromBf16(vb_bf[(kvh * B + (ki - v_ctx)) * hd + d]);
+                                acc += (scores[ki] / sum_e) * vv;
+                            }
+                            try std.testing.expectApproxEqAbs(acc, fromBf16(got[(bi * n_q + qh) * hd + d]), 2e-2);
                         }
-                        scores[ki] = dot * scale;
-                        if (scores[ki] > max_s) max_s = scores[ki];
-                    }
-                    var sum_e: f32 = 0;
-                    for (&scores) |*s| {
-                        s.* = @exp(s.* - max_s);
-                        sum_e += s.*;
-                    }
-                    for (0..hd) |d| {
-                        var acc: f32 = 0;
-                        for (0..vis_ctx + B) |ki| {
-                            const vv = if (ki < vis_ctx)
-                                fromBf16(vc_bf[(kvh * ctx_len + win_start + ki) * hd + d])
-                            else
-                                fromBf16(vb_bf[(kvh * B + (ki - vis_ctx)) * hd + d]);
-                            acc += (scores[ki] / sum_e) * vv;
-                        }
-                        try std.testing.expectApproxEqAbs(acc, fromBf16(got[(bi * n_q + qh) * hd + d]), 2e-2);
                     }
                 }
             }

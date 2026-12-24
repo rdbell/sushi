@@ -68,6 +68,7 @@ pub fn leanCheckpoint(cp: *Checkpoint) bool {
         }
         l.initialized = false;
     }
+    for (cp.dflash2_kv) |*kv| kv.deinit();
     cp.lean = true;
     return true;
 }
@@ -191,6 +192,26 @@ pub fn captureRequestWithKv(a: Allocator, r: State, pos: usize, _: api.Stream, i
         l.ssm_state = try captureRows(r.cache.dsaConst()[i].index, n);
         l.initialized = true;
     }
+    if (r.dflash2.n_layers > 0 and r.dflash2.cached_len == pos) {
+        cp.dflash2_kv = try a.alloc(Checkpoint.DFlash2KvSnapshot, r.dflash2.n_layers);
+        @memset(cp.dflash2_kv, .{});
+        for (0..r.dflash2.n_layers) |li| {
+            const src_kv = r.dflash2.kv[li];
+            if (src_kv.k.ctx == null or src_kv.v.ctx == null) return error.Mistral5CheckpointMismatch;
+            const k_sh = api.getShape(src_kv.k);
+            const v_sh = api.getShape(src_kv.v);
+            if (k_sh.len != 4 or !std.mem.eql(c_int, k_sh, v_sh) or
+                k_sh[2] < @as(c_int, @intCast(pos))) return error.Mistral5CheckpointMismatch;
+            const k_view = try api.slice(src_kv.k, &.{ 0, 0, 0, 0 }, &.{ k_sh[0], k_sh[1], @intCast(pos), k_sh[3] }, &.{ 1, 1, 1, 1 });
+            defer api.free(k_view);
+            const v_view = try api.slice(src_kv.v, &.{ 0, 0, 0, 0 }, &.{ v_sh[0], v_sh[1], @intCast(pos), v_sh[3] }, &.{ 1, 1, 1, 1 });
+            defer api.free(v_view);
+            const k_owned = try api.copyOwned(k_view);
+            errdefer api.free(k_owned);
+            const v_owned = try api.copyOwned(v_view);
+            cp.dflash2_kv[li] = .{ .k = k_owned, .v = v_owned };
+        }
+    }
     return cp;
 }
 
@@ -205,6 +226,9 @@ fn diskTierActive(config: *const @import("../model.zig").ModelConfig) bool {
 pub fn captureCheckpoint(a: Allocator, xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, pos: usize, to_ssd: bool) !?Checkpoint {
     const m = try fwd_call.of(xfm);
     const r = fwd_call.modelRequest(m, ctx);
+    if (fwd_call.modelDflash2Enabled(m) and r.dflash2.n_targets > 0 and r.dflash2.totalLen() == pos) {
+        try fwd_call.modelDflash2IngestPending(m, r);
+    }
     const omit_offloaded_kv = r.offload_rt != null and omitOffloadedKv(&xfm.config, to_ssd);
     var cp = try captureRequestWithKv(a, r, pos, fwd_call.modelStream(m), !omit_offloaded_kv);
     errdefer cp.deinit(a);
@@ -286,6 +310,7 @@ pub fn install(r: State, cp: *const Checkpoint, rows: *const Checkpoint) !void {
     if (borrowed != cp.lean or !holdsRows(rows) or rows.pos < cp.pos or rows.layers.len != cp.layers.len) return error.Mistral5CheckpointMismatch;
     try r.reserve(cp.pos);
     errdefer r.reset();
+    r.dflash2.reset();
     const gdp_n: usize = r.spec.gdp_count;
     const dsa_n: usize = r.spec.dsa_count;
     for (r.cache.gdpSlice(), cp.layers[0..gdp_n]) |*g, l| {
@@ -317,6 +342,37 @@ pub fn install(r: State, cp: *const Checkpoint, rows: *const Checkpoint) !void {
     if (r.mtp_enabled) {
         try check(cp.layers[0].aux_state, .bfloat16, &.{ 1, @intCast(r.dim) });
         try api.set(&r.hidden, cp.layers[0].aux_state);
+    }
+    if (rows.dflash2_kv.len > 0) {
+        if (rows.dflash2_kv.len > native.max_dflash2_layers) return error.Mistral5CheckpointMismatch;
+        for (rows.dflash2_kv, 0..) |kv, li| {
+            if (kv.k.ctx == null or kv.v.ctx == null or api.dtype(kv.k) != .bfloat16 or api.dtype(kv.v) != .bfloat16)
+                return error.Mistral5CheckpointMismatch;
+            const k_sh = api.getShape(kv.k);
+            const v_sh = api.getShape(kv.v);
+            if (k_sh.len != 4 or !std.mem.eql(c_int, k_sh, v_sh) or k_sh[0] != 1 or k_sh[1] <= 0 or k_sh[2] <= 0 or k_sh[3] <= 0)
+                return error.Mistral5CheckpointMismatch;
+            const have: usize = @intCast(k_sh[2]);
+            if (if (borrowed) have < cp.pos else have != cp.pos) return error.Mistral5CheckpointMismatch;
+            const k_owned = if (have == cp.pos)
+                try api.copyOwned(kv.k)
+            else blk: {
+                const view = try api.slice(kv.k, &.{ 0, 0, 0, 0 }, &.{ k_sh[0], k_sh[1], @intCast(cp.pos), k_sh[3] }, &.{ 1, 1, 1, 1 });
+                defer api.free(view);
+                break :blk try api.copyOwned(view);
+            };
+            errdefer api.free(k_owned);
+            const v_owned = if (have == cp.pos)
+                try api.copyOwned(kv.v)
+            else blk: {
+                const view = try api.slice(kv.v, &.{ 0, 0, 0, 0 }, &.{ v_sh[0], v_sh[1], @intCast(cp.pos), v_sh[3] }, &.{ 1, 1, 1, 1 });
+                defer api.free(view);
+                break :blk try api.copyOwned(view);
+            };
+            r.dflash2.kv[li] = .{ .k = k_owned, .v = v_owned, .cap_len = cp.pos };
+            r.dflash2.n_layers = @intCast(li + 1);
+        }
+        r.dflash2.cached_len = cp.pos;
     }
     r.cache.pos = cp.pos;
 }
@@ -1486,4 +1542,114 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
         try std.fmt.allocPrint(allocator, "{s}-tp{d}", .{ b, tp_size })
     else
         try std.fmt.allocPrint(allocator, "tp{d}", .{tp_size});
+}
+
+test "mistral5 prefix: RAM checkpoints preserve DFlash2 KV across direct, shared, and lean-borrowed restores" {
+    try api.requireGpu();
+    const t = std.testing;
+    const a = t.allocator;
+    const prefix_arch = @import("../arch/prefix.zig");
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    var cfg: @import("../model.zig").ModelConfig = .{};
+    cfg.model_type = "mistral5";
+    var tokens: [120]u32 = undefined;
+    for (&tokens, 0..) |*tok, i| tok.* = @intCast(500 + i);
+
+    const n_df_layers: usize = 2;
+    const n_kv: usize = 2;
+    const cap_len: usize = 128;
+    const hd: usize = 4;
+
+    var src = native.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = false, .limit = 256 };
+    defer src.deinit();
+    try testRequest(a, &src, tokens.len);
+    var k_host: [n_df_layers][n_kv * cap_len * hd]u16 = undefined;
+    var v_host: [n_df_layers][n_kv * cap_len * hd]u16 = undefined;
+    for (0..n_df_layers) |li| {
+        for (0..n_kv * cap_len * hd) |i| {
+            k_host[li][i] = @as(u16, 0x3C00) +% @as(u16, @truncate(li * 100 + i));
+            v_host[li][i] = @as(u16, 0x4000) +% @as(u16, @truncate(li * 100 + i));
+        }
+        src.dflash2.kv[li] = .{
+            .k = try api.newData(&k_host[li], &.{ 1, n_kv, cap_len, hd }, .bfloat16),
+            .v = try api.newData(&v_host[li], &.{ 1, n_kv, cap_len, hd }, .bfloat16),
+            .cap_len = cap_len,
+        };
+    }
+    src.dflash2.n_layers = n_df_layers;
+
+    var empty_kv = try trunk.KVCache.init(a, 0);
+    defer empty_kv.deinit();
+    var hc = pc.HotPrefixCache.initWithMem(a, 4, 64 << 20);
+    hc.arrays_on = s;
+    defer hc.deinit();
+    hc.ssm_checkpoint_max = prefix_arch.entryCheckpointMax(&cfg, 16);
+    hc.lean_points = prefix_arch.leanPoints(&cfg);
+
+    // Commit turn 1 at pos=50 (full DFlash2 KV), then extend with turn 2 at pos=90 (turn 1 becomes lean).
+    src.dflash2.cached_len = 50;
+    empty_kv.step = 50;
+    try t.expectEqual(pc.CommitStatus{ .ok = 51 }, try hc.commitWithMediaState(&empty_kv, tokens[0..51], false, 0, 0, null, try testTurn(a, &src, 50, 1, s), null, 51));
+    const one_pt_bytes = hc.entries.items[0].ssm_bytes;
+    const df_50_bytes: u64 = n_df_layers * 2 * n_kv * 50 * hd * 2;
+    try t.expect(one_pt_bytes > df_50_bytes);
+
+    src.dflash2.cached_len = 90;
+    empty_kv.step = 90;
+    try t.expectEqual(pc.CommitStatus{ .ok = 91 }, try hc.commitWithMediaState(&empty_kv, tokens[0..91], false, 0, 0, null, try testTurn(a, &src, 90, 2, s), null, 91));
+    try t.expectEqual(@as(usize, 1), hc.entryCount());
+    try t.expect(hc.entries.items[0].ssm_checkpoints.?[0].lean);
+
+    // 1. Direct restore at pos=90 restores full DFlash2 KV with exact BF16 values.
+    {
+        var dst = native.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = false, .limit = 256 };
+        defer dst.deinit();
+        var dst_kv = try trunk.KVCache.init(a, 0);
+        defer dst_kv.deinit();
+        var off: usize = 0;
+        const res = try hc.lookupImpl(&dst_kv, &off, @import("../arch/prefix.zig").recurrent("mistral5", &dst), s, tokens[0..91], false, 0, null, &.{}, null, null, false, &.{}, .whole);
+        try t.expectEqual(@as(usize, 90), res.matched);
+        try t.expectEqual(@as(u8, n_df_layers), dst.dflash2.n_layers);
+        try t.expectEqual(@as(usize, 90), dst.dflash2.cached_len);
+        try t.expectEqual(@as(usize, 90), dst.dflash2.totalLen());
+        for (0..n_df_layers) |li| {
+            const gk = try api.data(u16, dst.dflash2.kv[li].k);
+            const gv = try api.data(u16, dst.dflash2.kv[li].v);
+            for (0..n_kv) |h| {
+                try t.expectEqualSlices(u16, k_host[li][h * cap_len * hd ..][0 .. 90 * hd], gk[h * 90 * hd ..][0 .. 90 * hd]);
+                try t.expectEqualSlices(u16, v_host[li][h * cap_len * hd ..][0 .. 90 * hd], gv[h * 90 * hd ..][0 .. 90 * hd]);
+            }
+        }
+    }
+
+    // 2. Forked lookup at pos=50 restores from the lean point by borrowing [0..50) from the pos=90 row holder!
+    {
+        var forked: [70]u32 = undefined;
+        @memcpy(forked[0..55], tokens[0..55]);
+        for (forked[55..], 0..) |*tok, i| tok.* = @intCast(9000 + i);
+        var dst = native.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = false, .limit = 256 };
+        defer dst.deinit();
+        var dst_kv = try trunk.KVCache.init(a, 0);
+        defer dst_kv.deinit();
+        var off: usize = 0;
+        const res = try hc.lookupImpl(&dst_kv, &off, @import("../arch/prefix.zig").recurrent("mistral5", &dst), s, &forked, false, 0, null, &.{}, null, null, false, &.{}, .whole);
+        try t.expectEqual(@as(usize, 50), res.matched);
+        try t.expectEqual(@as(u8, n_df_layers), dst.dflash2.n_layers);
+        try t.expectEqual(@as(usize, 50), dst.dflash2.cached_len);
+        try t.expectEqual(@as(usize, 50), dst.dflash2.totalLen());
+        for (0..n_df_layers) |li| {
+            const gk = try api.data(u16, dst.dflash2.kv[li].k);
+            const gv = try api.data(u16, dst.dflash2.kv[li].v);
+            for (0..n_kv) |h| {
+                try t.expectEqualSlices(u16, k_host[li][h * cap_len * hd ..][0 .. 50 * hd], gk[h * 50 * hd ..][0 .. 50 * hd]);
+                try t.expectEqualSlices(u16, v_host[li][h * cap_len * hd ..][0 .. 50 * hd], gv[h * 50 * hd ..][0 .. 50 * hd]);
+            }
+        }
+    }
 }

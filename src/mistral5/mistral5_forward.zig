@@ -949,6 +949,8 @@ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: A
     var gdp_idx: usize = 0;
     var dsa_idx: usize = 0;
     const layers = m.config.layerSlice();
+    const dflash2_aligned = m.dflash2 != null and groups == null and
+        r.dflash2.totalLen() == (if (r.verify) |v| v.mark_pos else r.cache.pos);
     var last_block_tap: Arr = api.none;
     defer api.free(last_block_tap);
     for (layers, m.weights.blocks, 0..) |spec, *weights, block_idx| {
@@ -958,7 +960,7 @@ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: A
         var b: Block = .{ .o = &o, .r = r, .batch = groups, .c = &m.config, .stream = m.stream, .shard = m.shard, .sign_fix = m.tp_sign_fix, .streams = streams, .w = weights, .slot = cursor.*, .pending = &pending };
         try block(&b, spec.ffn, sink);
         cursor.* += 1;
-        if (groups == null) {
+        if (dflash2_aligned) {
             if (m.dflash2) |df| {
                 if (df.config.targetTapIndex(block_idx)) |ti| {
                     const last_tap = try captureDflash2Tap(m, r, streams, &pending, block_idx, layers.len, ti, df.config.n_target_layers);

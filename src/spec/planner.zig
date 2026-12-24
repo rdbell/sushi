@@ -310,23 +310,16 @@ pub const SoloPolicy = struct {
         self.dflash2_plain_skip = 0;
     }
 
-    /// Parallel block verify width (`8..16` adaptive floor, or pinned `SUSHI_M5_DFLASH2_BLOCK`),
-    /// never collapsing a drafted DFlash2 block to 1 row after paying the fixed parallel draft cost.
+    /// Parallel block verify width: uses calibrated EV-optimal `rows(conf)` (or explicit
+    /// `SUSHI_M5_DFLASH2_BLOCK` pin) with floor `>= 2` so a drafted block is never discarded
+    /// to 1 row, without forcing wasteful 8..12-row verifies when tail survival is near zero.
     pub fn dflash2VerifyRows(self: *const SoloPolicy, conf: []const f32, block_len: usize, pinned_rows: ?usize) usize {
         const hi: usize = @min(@as(usize, self.range.max_rows), block_len);
-        const lo: usize = @min(@as(usize, self.range.min_rows), hi);
         if (hi <= 1) return hi;
+        const lo: usize = @min(hi, @max(@as(usize, self.range.min_rows), 2));
         if (pinned_rows) |pin| return std.math.clamp(pin, lo, hi);
         const ev_rows: usize = @min(@as(usize, self.rows(conf)), hi);
-        const floor_rows: usize = if (self.dflash2_accept_ewma >= 4.0)
-            @min(hi, 16)
-        else if (self.dflash2_accept_ewma >= 2.0)
-            @min(hi, 12)
-        else if (self.dflash2_accept_ewma >= 0.8)
-            @min(hi, 8)
-        else
-            @min(hi, 4);
-        return std.math.clamp(@max(ev_rows, floor_rows), lo, hi);
+        return std.math.clamp(ev_rows, lo, hi);
     }
 
     /// True when verify row scaling is SSD-streamed rather than a resident/TP load

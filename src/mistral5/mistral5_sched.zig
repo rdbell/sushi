@@ -95,6 +95,9 @@ pub fn packedMaxTokens(xfm: *const Trunk) usize {
 
 pub fn packedPrefillEligible(slot: *const SlotConst) bool {
     const xfm = slot.model.trunk orelse return false;
+    if (fwd_call.of(xfm)) |m| {
+        if (fwd_call.modelDflash2Enabled(m)) return false;
+    } else |_| {}
     if (slot.full_prompt.len == 0 or slot.full_prompt.len > packedMaxTokens(xfm)) return false;
     if (slot.cancelled.load(.acquire) or slot.cached_tokens != 0 or slot.cache.step != 0) return false;
     if (slot.has_vision_embeddings or slot.has_deferred_media or slot.media_start != null or

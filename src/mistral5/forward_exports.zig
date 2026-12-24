@@ -85,6 +85,13 @@ pub const fns = struct {
     pub fn modelDflash2Enabled(op: *const ModelOpaque) bool {
         return asModelConst(op).dflash2 != null;
     }
+    pub fn modelDflash2IngestPending(op: *ModelOpaque, r: *Request) anyerror!void {
+        const m = asModel(op);
+        const df = m.dflash2 orelse return;
+        const scope = api.enter(m.s);
+        defer scope.end();
+        try df.ingestPendingTaps(&r.dflash2);
+    }
     pub fn offloadAllocSlot(op: *OffloadRuntimeOpaque) anyerror!u8 {
         return asOffload(op).allocSlot();
     }

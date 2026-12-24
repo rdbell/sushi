@@ -5158,7 +5158,8 @@ pub const dflash2 = struct {
     };
 
     /// Fused bidirectional GQA Flash-Decoding pass 1 over `[ctx_window, block]` without KV concat or GQA copy.
-    /// `meta = { vis_ctx, k_start, parts, scale_bits }`. Supports `hd <= 128` divisible by 4, any `B <= 32`.
+    /// `meta = { vis_ctx, k_start, parts, scale_bits, sliding_window }` (`sliding_window == 0` for full attention).
+    /// Supports `hd <= 128` divisible by 4, any `B <= 32`, and exact per-query sliding window `k >= (pos0 + bi + 1) - win`.
     pub const attn_p1_spec: custom.KernelSpec = .{
         .name = "sushi_m5_dflash2_attn_p1",
         .inputs = &.{
@@ -5189,6 +5190,7 @@ pub const dflash2 = struct {
         \\const uint k_start = meta[1];
         \\const uint parts = meta[2];
         \\const float scale = as_type<float>(meta[3]);
+        \\const uint win = meta[4];
         \\if (qh >= n_q || part >= parts) return;
         \\const uint gqa = n_q / n_kv;
         \\const uint kvh = qh / gqa;
@@ -5203,6 +5205,7 @@ pub const dflash2 = struct {
         \\const size_t kb_head_off = size_t(kvh) * B * hd;
         \\for (uint b_base = 0u; b_base < B; b_base += 16u) {
         \\    uint b_idx[4];
+        \\    uint row_lo[4];
         \\    float4 q_reg[4];
         \\    float4 o_reg[4];
         \\    float m_reg[4];
@@ -5211,6 +5214,9 @@ pub const dflash2 = struct {
         \\    for (uint j = 0u; j < 4u; ++j) {
         \\        const uint bi = b_base + sg + j * 4u;
         \\        b_idx[j] = bi;
+        \\        const uint p_abs = k_start + vis_ctx + bi;
+        \\        const uint abs_lo = (win > 0u && p_abs + 1u > win) ? (p_abs + 1u - win) : 0u;
+        \\        row_lo[j] = (abs_lo > k_start) ? (abs_lo - k_start) : 0u;
         \\        o_reg[j] = float4(0.0f);
         \\        m_reg[j] = -INFINITY;
         \\        l_reg[j] = 0.0f;
@@ -5236,7 +5242,7 @@ pub const dflash2 = struct {
         \\        const float4 vv = active ? float4(*(const device bfloat4*)(v_ptr + lane * 4u)) : float4(0.0f);
         \\        #pragma unroll
         \\        for (uint j = 0u; j < 4u; ++j) {
-        \\            if (b_idx[j] < B) {
+        \\            if (b_idx[j] < B && ki >= row_lo[j]) {
         \\                const float s = simd_sum(dot(q_reg[j], kv)) * scale;
         \\                const float new_m = max(m_reg[j], s);
         \\                const float alpha = (m_reg[j] == -INFINITY) ? 0.0f : exp(m_reg[j] - new_m);

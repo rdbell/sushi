@@ -1362,20 +1362,31 @@ pub const Model = struct {
         const v = &r.verify.?;
         const pos = try v.commitPos(accepted);
         if (self.dflash2 != null and v.dflash2_n_targets > 0) {
-            r.dflash2.clearPending();
-            errdefer r.dflash2.clearPending();
             const keep_rows = accepted + 1;
-            for (0..v.dflash2_n_targets) |ti| {
-                const full_tap = v.dflash2_taps_seq[ti];
-                if (full_tap.ctx == null) return error.TensorShape;
-                if (keep_rows == v.n) {
-                    r.dflash2.pending_taps[ti] = try api.retain(full_tap);
-                } else {
-                    const sliced = try rows(full_tap, 0, keep_rows);
-                    defer api.free(sliced);
-                    r.dflash2.pending_taps[ti] = try api.copyOwned(sliced);
+            if (r.dflash2.totalLen() == v.mark_pos) {
+                errdefer r.dflash2.reset();
+                for (0..v.dflash2_n_targets) |ti| {
+                    const full_tap = v.dflash2_taps_seq[ti];
+                    if (full_tap.ctx == null) return error.TensorShape;
+                    const kept = if (keep_rows == v.n)
+                        try api.retain(full_tap)
+                    else blk: {
+                        const sliced = try rows(full_tap, 0, keep_rows);
+                        defer api.free(sliced);
+                        break :blk try api.copyOwned(sliced);
+                    };
+                    if (r.dflash2.pending_taps[ti].ctx != null) {
+                        defer api.free(kept);
+                        const merged = try api.concat(&.{ r.dflash2.pending_taps[ti], kept }, 0);
+                        api.free(r.dflash2.pending_taps[ti]);
+                        r.dflash2.pending_taps[ti] = merged;
+                    } else {
+                        r.dflash2.pending_taps[ti] = kept;
+                    }
                 }
-                r.dflash2.n_targets = @intCast(ti + 1);
+                r.dflash2.n_targets = v.dflash2_n_targets;
+            } else {
+                r.dflash2.clearPending();
             }
         }
         try self.primeAt(r, v.mark_pos, v.emb_seq, v.hidden_seq, accepted + 1, 0, predict);
@@ -2200,4 +2211,52 @@ test "mistral5 plain tick rejects duplicate requests at the slot ceiling" {
     reqs[reqs.len - 1] = reqs[0];
     const ids: [reqs.len]u32 = @splat(1);
     try expectError(error.InvalidMistral5Input, m.joinPlain(&reqs, &ids, false));
+}
+
+test "mistral5 finishRecorded appends DFlash2 pending taps across back-to-back stage and copy verifies" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    var dummy_df: dflash2_mod.Runtime = undefined;
+    var m: Model = undefined;
+    m.s = api.stream();
+    m.dflash2 = &dummy_df;
+    m.mtp_enabled = false;
+
+    var r: Request = .{ .limit = 64, .spec = .{ .gdp_count = 0, .dsa_count = 0 } };
+    defer r.deinit();
+    try r.reserve(32);
+    r.cache.pos = 10;
+    r.dflash2.cached_len = 10;
+
+    // Round 1 (stage verify of 4 rows, accepted = 2 -> keep 3 rows -> pos 13, pending = 3).
+    try r.beginVerify(&.{ 1, 2, 3, 4 });
+    const t1_vals = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 }; // [4, 2]
+    r.verify.?.dflash2_taps_seq[0] = try api.newData(&t1_vals, &.{ 4, 2 }, .float32);
+    r.verify.?.dflash2_n_targets = 1;
+    r.verify.?.hidden_seq = try api.retain(r.verify.?.dflash2_taps_seq[0]);
+    r.verify.?.recorded = true;
+    try r.cache.advance(4);
+    try m.finishVerify(&r, 2);
+    try std.testing.expectEqual(@as(usize, 13), r.cache.pos);
+    try std.testing.expectEqual(@as(usize, 3), r.dflash2.pendingLen());
+    try std.testing.expectEqual(@as(usize, 13), r.dflash2.totalLen());
+
+    // Round 2 (copy verify of 3 rows without ingestPendingTaps in between, accepted = 1 -> keep 2 rows -> pos 15, pending = 5).
+    try r.beginVerify(&.{ 5, 6, 7 });
+    const t2_vals = [_]f32{ 9, 10, 11, 12, 13, 14 }; // [3, 2]
+    r.verify.?.dflash2_taps_seq[0] = try api.newData(&t2_vals, &.{ 3, 2 }, .float32);
+    r.verify.?.dflash2_n_targets = 1;
+    r.verify.?.hidden_seq = try api.retain(r.verify.?.dflash2_taps_seq[0]);
+    r.verify.?.recorded = true;
+    try r.cache.advance(3);
+    try m.finishVerify(&r, 1);
+    try std.testing.expectEqual(@as(usize, 15), r.cache.pos);
+    try std.testing.expectEqual(@as(usize, 5), r.dflash2.pendingLen());
+    try std.testing.expectEqual(@as(usize, 15), r.dflash2.totalLen());
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4, 5, 6, 9, 10, 11, 12 }, try api.data(f32, r.dflash2.pending_taps[0]));
 }
