@@ -66,6 +66,7 @@ pub const HostPolicySigs = struct {
     pub const setDflash2Dir = fn ([]const u8) bool;
     pub const clearDflash2Dir = fn () void;
     pub const dflash2Dir = fn () ?[]const u8;
+    pub const dflash2BlockOverride = fn () ?u32;
 };
 
 pub const Sigs = struct {
@@ -223,6 +224,9 @@ pub fn clearDflash2Dir() void {
 pub fn dflash2Dir() ?[]const u8 {
     return callPolicy("dflash2Dir", .{});
 }
+pub fn dflash2BlockOverride() ?u32 {
+    return callPolicy("dflash2BlockOverride", .{});
+}
 pub fn modelPlainKeepHiddenPtr(m: *ModelOpaque) *bool {
     return call("modelPlainKeepHiddenPtr", .{m});
 }
@@ -353,7 +357,7 @@ pub const drafter = struct {
     pub const Head = *Trunk;
     pub const checkpoint_depth = types.mtp_checkpoint_depth;
     pub const depth = types.mtp_depth;
-    pub const max_rows = types.mtp_max_rows;
+    pub const max_rows = types.verify_max;
     pub const Draft = types.Draft;
     pub const diag_env = "SUSHI_MISTRAL5_MTP_ROWS";
 

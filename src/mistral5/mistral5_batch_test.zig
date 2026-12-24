@@ -339,13 +339,14 @@ test "mistral5 ragged G17 verification and copy stay below the NAX cutover" {
     {
         const scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
         defer scope.end();
-        const rows: usize = if (lossless.naxMinRows() == 8) 7 else 8;
+        const rows: usize = @min(@as(usize, 16), @as(usize, @intCast(lossless.naxMinRows())) -| 1);
+        const mtp_block: usize = @min(@as(usize, 7), rows -| 1);
         try std.testing.expectEqual(rows, Hooks.exactVerifyRows(&xfm));
         try std.testing.expect(Hooks.widthExact(&xfm));
-        try std.testing.expectEqual(rows - 1, Hooks.stageBlock(&xfm));
+        try std.testing.expectEqual(@as(u32, @intCast(mtp_block)), Hooks.stageBlock(&xfm));
         const arm = Hooks.copyArm(&xfm) orelse return error.MissingCopyArm;
         try std.testing.expectEqual(rows, arm.exact_rows);
-        try std.testing.expectEqual(rows - 1, arm.block);
+        try std.testing.expectEqual(mtp_block, arm.block);
 
         // Synthetic fanouts exercise the 512-pair boundary independently of row count.
         c.moe.top_k = 128;
@@ -365,15 +366,15 @@ test "mistral5 ragged G17 verification and copy stay below the NAX cutover" {
         try std.testing.expectEqual(@as(usize, 1), Hooks.exactVerifyRows(&xfm));
         try std.testing.expect(!Hooks.widthExact(&xfm));
 
-        // Raw MXFP4 (pack == null) stays uncapped through max_rows.
+        // Raw MXFP4 (pack == null) stays uncapped through verify_max (16).
         c.pack = null;
         c.moe.top_k = 8;
-        try std.testing.expectEqual(@as(usize, 8), Hooks.exactVerifyRows(&xfm));
+        try std.testing.expectEqual(@as(usize, 16), Hooks.exactVerifyRows(&xfm));
         c.pack = .{ .expert_format = .mxfp4 };
     }
     const scope = device.withProfile(device.simdOnly());
     defer scope.end();
-    try std.testing.expectEqual(8, Hooks.exactVerifyRows(&xfm));
+    try std.testing.expectEqual(@as(usize, 16), Hooks.exactVerifyRows(&xfm));
 }
 
 test "mistral5 shortlist coarseGeometry admits v*d >= 2^32 and specs use 64-bit offsets" {

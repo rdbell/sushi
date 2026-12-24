@@ -138,6 +138,16 @@ pub fn Rounds(comptime A: type) type {
             return null;
         }
 
+        fn isParallelBlock(xfm: *Trunk) bool {
+            if (comptime @hasDecl(A, "isParallelBlockDrafter")) return A.isParallelBlockDrafter(xfm);
+            return false;
+        }
+
+        fn parallelPinnedRows(xfm: *Trunk) ?usize {
+            if (comptime @hasDecl(A, "parallelBlockPinnedRows")) return A.parallelBlockPinnedRows(xfm);
+            return null;
+        }
+
         fn copyVerifyCap(self: *const Generator, arm: CopyArm, buf_len: usize, think_room: ?u32) usize {
             var cap: usize = @min(
                 buf_len,
@@ -335,7 +345,7 @@ pub fn Rounds(comptime A: type) type {
             if (self.spec_disabled_runtime and self.spec_disable_reason == .max_ctx) return true;
             const gated = fixed_rows == null or gate_non_exact;
             return switch (self.drafter_diag) {
-                .off, .log => gated and self.drafter_policy.nextIsPlainAfter(steps),
+                .off, .log => gated and (if (isParallelBlock(self.xfm)) self.drafter_policy.dflash2ShouldBailPlain() else self.drafter_policy.nextIsPlainAfter(steps)),
                 .rows => |n| n == 1,
                 .sweep => false,
             };
@@ -415,7 +425,7 @@ pub fn Rounds(comptime A: type) type {
             const policy_plain = if (self.spec_disabled_runtime and self.spec_disable_reason == .max_ctx)
                 true
             else switch (self.drafter_diag) {
-                .off, .log => gated and self.drafter_policy.next() == .plain,
+                .off, .log => gated and (if (isParallelBlock(xfm)) self.drafter_policy.dflash2Next() == .plain else self.drafter_policy.next() == .plain),
                 .rows => |n| n == 1,
                 .sweep => false,
             };
@@ -510,10 +520,11 @@ pub fn Rounds(comptime A: type) type {
             const copy_backoff_skipped = copied == 0 and self.drafter_copy_backoff.owed < copy_backoff_owed_before;
             const rem_budget: ?u32 = if (self.max_tokens > 0) self.max_tokens -| self.completion_tokens else null;
             const gated = fixed_rows == null or gate_non_exact;
+            const parallel_block = isParallelBlock(xfm);
             const policy_rows: ?usize = if (copied > 0) copied + 1 else if (lookup_mode or (self.spec_disabled_runtime and self.spec_disable_reason == .max_ctx)) 1 else switch (diag) {
                 .off, .log => if (policy.range.max_rows <= 1 or (rem_budget != null and rem_budget.? <= 1))
                     1
-                else if (gated and policy.next() == .plain)
+                else if (gated and (if (parallel_block) policy.dflash2Next() == .plain else policy.next() == .plain))
                     1
                 else
                     fixed_rows,
@@ -546,7 +557,12 @@ pub fn Rounds(comptime A: type) type {
                 // widths (`forced - 1`), and the policy's shorter block after misses.
                 block = if (comptime @hasDecl(A, "draftMeasured")) blk: {
                     const stage_block = A.stageBlock(xfm);
-                    var lim = policy.draftCap(diag, forced, stage_block, rem_budget);
+                    var lim: ?u32 = if (parallel_block) pblk: {
+                        if (diag == .rows or diag == .sweep) break :pblk null;
+                        var cap_d: u32 = @min(stage_block, policy.range.max_rows -| 1);
+                        if (rem_budget) |rem| cap_d = @min(cap_d, rem -| 1);
+                        break :pblk if (cap_d < stage_block) cap_d else null;
+                    } else policy.draftCap(diag, forced, stage_block, rem_budget);
                     if (diag == .off or diag == .log) if (forced) |f| {
                         const f_drafts: u32 = @intCast(f -| 1);
                         if (f_drafts < stage_block) lim = if (lim) |l| @min(l, f_drafts) else f_drafts;
@@ -571,7 +587,12 @@ pub fn Rounds(comptime A: type) type {
             };
             // The budget pre-commit invariant: t1 and the kept drafts together fit the tokens still allowed,
             // and adaptive selection never exceeds the initialized entries in `ids_buf[0..block_len]`.
-            const stage_rows: usize = if (forced) |f| f else @min(policy.rows(conf_buf[0 .. block_len - 1]), block_len);
+            const stage_rows: usize = if (forced) |f|
+                f
+            else if (parallel_block and block != null)
+                policy.dflash2VerifyRows(conf_buf[0 .. block_len - 1], block_len, parallelPinnedRows(xfm))
+            else
+                @min(policy.rows(conf_buf[0 .. block_len - 1]), block_len);
             var wanted: usize = stage_rows;
             var stage_conf_len: usize = block_len - 1;
             var blind_replaced: bool = false;
@@ -701,6 +722,9 @@ pub fn Rounds(comptime A: type) type {
                 else
                     ms(verify_ns);
                 if (lookup_mode and self.spec_cost_solo and !epoch_moved) lookup_spec.observeRoundEx(lookup_pick, rows, exact_rows, accepted, draft_ms + verify_ms);
+                if (parallel_block and block != null) {
+                    policy.dflash2ObserveRound(@intCast(accepted));
+                }
                 if (epoch_moved) {
                     if (!copy_round and block != null) {
                         policy.observeGroupedRound(conf_buf[0..stage_conf_len], @intCast(rows), accepted);

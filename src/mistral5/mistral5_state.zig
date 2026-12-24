@@ -18,6 +18,7 @@ pub const max_dflash2_targets: usize = 16;
 pub const DFlash2Kv = struct {
     k: Arr = api.none,
     v: Arr = api.none,
+    cap_len: usize = 0,
 
     pub fn deinit(self: *DFlash2Kv) void {
         api.free(self.k);
@@ -32,6 +33,18 @@ pub const DFlash2State = struct {
     kv: [max_dflash2_layers]DFlash2Kv = @splat(.{}),
     n_layers: u8 = 0,
     cached_len: usize = 0,
+
+    pub fn pendingLen(self: *const DFlash2State) usize {
+        if (self.n_targets == 0) return 0;
+        const first = self.pending_taps[0];
+        if (first.ctx == null) return 0;
+        const sh = api.getShape(first);
+        return if (sh.len >= 1 and sh[0] > 0) @intCast(sh[0]) else 0;
+    }
+
+    pub fn totalLen(self: *const DFlash2State) usize {
+        return self.cached_len + self.pendingLen();
+    }
 
     pub fn hasContext(self: *const DFlash2State) bool {
         return self.cached_len > 0 or self.n_targets > 0;
@@ -311,7 +324,7 @@ pub const Ctx = struct {
     request: ?*Request = null,
 
     pub fn verifyRowsMax(_: *const @import("../model.zig").ModelConfig) usize {
-        return types.mtp_max_rows;
+        return types.verify_max;
     }
 };
 

@@ -13,7 +13,18 @@ const bf16_rerank = msl.bf16_rerank;
 pub const specs = msl.specs;
 
 pub const max_slots = 8;
+pub const max_dflash2_slots = 16;
 const buckets = 1024;
+
+pub const Candidates = struct {
+    scores: A,
+    ids: A,
+
+    pub fn deinit(self: Candidates) void {
+        api.free(self.scores);
+        api.free(self.ids);
+    }
+};
 
 // Limit collisions to two rows per bucket on small heads. Rerank uses four SIMD groups.
 fn candidateCount(v: c_int) c_int {
@@ -98,13 +109,17 @@ pub fn coarseGeometry(v: u32, d: u32) bool {
     return v >= buckets and v <= std.math.maxInt(c_int) / 32 and d > 0 and d <= 8192 and d % 128 == 0;
 }
 
-pub fn supportsCoarse(mode: @FieldType(@import("mistral5_weights.zig").DenseLin, "mode"), v: c_int, d: c_int) bool {
+fn supportsCoarseMode(mode: @FieldType(@import("mistral5_weights.zig").DenseLin, "mode"), v: c_int, d: c_int, allow_bf16_nax: bool) bool {
     const codec = switch (mode) {
         .fast8, .fast6_g1 => true,
-        .bf16 => bf16Coarse(),
+        .bf16 => allow_bf16_nax or bf16Coarse(),
         .mxfp8 => false,
     };
     return codec and v > 0 and d > 0 and coarseGeometry(@intCast(v), @intCast(d));
+}
+
+pub fn supportsCoarse(mode: @FieldType(@import("mistral5_weights.zig").DenseLin, "mode"), v: c_int, d: c_int) bool {
+    return supportsCoarseMode(mode, v, d, false);
 }
 
 /// A BF16 head drafts through the shortlist only on GPUs without NAX.
@@ -176,13 +191,173 @@ pub fn pickDraft(m: *Model, h: A) !Pick {
     return out[0];
 }
 
-fn coarseBatch(x: A, pair: [2]A, groups: c_int, n: c_int) !A {
+fn coarseBatchSingle(x: A, pair: [2]A, groups: c_int, n: c_int) !A {
     var cfg: api.KernelConfig = .{ .grid = .{ 128 * groups, 1, 1 }, .group = .{ 128, 1, 1 } };
     try cfg.addOutput(&.{ n, groups }, .uint32);
-    try cfg.addTemplate("CAP", .{ .int = if (n <= 4) 4 else 8 });
+    try cfg.addTemplate("CAP", .{ .int = if (n <= 4) 4 else if (n <= 8) 8 else 16 });
     const d = api.getShape(x)[1];
     try cfg.addTemplate("WIDTH", .{ .int = if (d <= 3072) 24 else if (d <= 5632) 44 else 64 });
     return api.launch1(try mlp.kernel(specs[4]), &.{ x, pair[0], pair[1] }, &cfg);
+}
+
+fn coarseBatch(x: A, pair: [2]A, groups: c_int, n: c_int) !A {
+    const d = api.getShape(x)[1];
+    if (n <= 8 or d <= 5632) return coarseBatchSingle(x, pair, groups, n);
+    // WIDTH=64 (`d > 5632`) caps TG SRAM at CAP=8: chunk `n > 8` in 8-row slices.
+    const first_x = try @import("mistral5_model.zig").rows(x, 0, 8);
+    defer api.free(first_x);
+    const rest_x = try @import("mistral5_model.zig").rows(x, 8, @intCast(n));
+    defer api.free(rest_x);
+    const first_ids = try coarseBatchSingle(first_x, pair, groups, 8);
+    defer api.free(first_ids);
+    const rest_ids = try coarseBatchSingle(rest_x, pair, groups, n - 8);
+    defer api.free(rest_ids);
+    return api.concat(&.{ first_ids, rest_ids }, 0);
+}
+
+/// Precompiles the DFlash2 shortlist kernels (`coarse2_topk_batch` CAP=16, `build_bf16`/`bf16_rerank`,
+/// and `fast8_rerank_batch` as needed) on tiny dummy tensors before `seal(true)`.
+pub fn warmDflash2Pipelines(
+    s: api.Stream,
+    mode: @FieldType(@import("mistral5_weights.zig").DenseLin, "mode"),
+    vocab: u32,
+    dim: u32,
+) !void {
+    if (vocab == 0) return;
+    const v: c_int = std.math.cast(c_int, vocab) orelse return;
+    const d: c_int = std.math.cast(c_int, dim) orelse return;
+    if (!supportsCoarseMode(mode, v, d, true)) return;
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const v_dummy: c_int = 16;
+    const groups: c_int = 4;
+    const codes = try api.zeros(&.{ v_dummy, @divExact(d, 32) }, .uint32);
+    defer api.free(codes);
+    const scales = try api.zeros(&.{v_dummy}, .float16);
+    defer api.free(scales);
+    // Warm `sushi_m5_coarse2_topk` (n=1) plus `coarse2_topk_batch` CAP=4, 8, and (when d <= 5632) CAP=16.
+    {
+        const x1 = try api.zeros(&.{ 1, d }, .bfloat16);
+        defer api.free(x1);
+        var c1: api.KernelConfig = .{ .grid = .{ 128 * groups, 1, 1 }, .group = .{ 128, 1, 1 } };
+        try c1.addOutput(&.{groups}, .uint32);
+        const id1 = try api.launch1(try mlp.kernel(specs[1]), &.{ x1, codes, scales }, &c1);
+        defer api.free(id1);
+        try api.evalAll(&.{id1});
+    }
+    const caps = if (d <= 5632) [_]c_int{ 2, 5, 15 } else [_]c_int{ 2, 5 };
+    for (caps) |n| {
+        const x = try api.zeros(&.{ n, d }, .bfloat16);
+        defer api.free(x);
+        const ids = try coarseBatch(x, .{ codes, scales }, groups, n);
+        defer api.free(ids);
+        try api.evalAll(&.{ids});
+    }
+    if (mode == .fast6_g1) {
+        const g_cnt = @divExact(d, 128);
+        const k_words: c_int = @intCast(@import("../fast6_g1_tables.zig").wordsForK(@intCast(d)));
+        const w = try api.zeros(&.{ 4, k_words }, .int32);
+        defer api.free(w);
+        const sc = try api.zeros(&.{ 1, 4 }, .float32);
+        defer api.free(sc);
+        var bcfg: api.KernelConfig = .{ .grid = .{ 32 * 4, 1, 1 }, .group = .{ 32, 1, 1 } };
+        try bcfg.addOutput(&.{ 4, @divExact(d, 32) }, .uint32);
+        try bcfg.addOutput(&.{4}, .float16);
+        try bcfg.addTemplate("G", .{ .int = g_cnt });
+        const built = try api.launch2(try mlp.kernel(build_g1), &.{ w, sc }, &bcfg);
+        defer api.free(built[0]);
+        defer api.free(built[1]);
+        const x = try api.zeros(&.{ 2, d }, .float32);
+        defer api.free(x);
+        const flat_ids = try api.zeros(&.{2 * groups}, .uint32);
+        defer api.free(flat_ids);
+        var rcfg: api.KernelConfig = .{ .grid = .{ 128 * @divTrunc(groups + 15, 16), 2, 1 }, .group = .{ 128, 1, 1 } };
+        try rcfg.addOutput(&.{ 2, groups }, .float32);
+        try rcfg.addTemplate("T", .{ .dtype = .float32 });
+        try rcfg.addTemplate("IT", .{ .dtype = .uint32 });
+        const scores = try api.launch1(try mlp.kernel(fast6.g1_score_spec), &.{ x, w, sc, flat_ids }, &rcfg);
+        defer api.free(scores);
+        try api.evalAll(&.{ built[0], built[1], scores });
+    } else if (mode == .bf16) {
+        const w = try api.zeros(&.{ 4, 128 }, .bfloat16);
+        defer api.free(w);
+        var bcfg: api.KernelConfig = .{ .grid = .{ 32 * 4, 1, 1 }, .group = .{ 32, 1, 1 } };
+        try bcfg.addOutput(&.{ 4, 4 }, .uint32);
+        try bcfg.addOutput(&.{4}, .float16);
+        const built = try api.launch2(try mlp.kernel(build_bf16), &.{w}, &bcfg);
+        defer api.free(built[0]);
+        defer api.free(built[1]);
+        const x = try api.zeros(&.{ 2, 128 }, .bfloat16);
+        defer api.free(x);
+        const ids = try api.zeros(&.{ 2, groups }, .uint32);
+        defer api.free(ids);
+        var rcfg: api.KernelConfig = .{ .grid = .{ 32 * groups, 2, 1 }, .group = .{ 128, 1, 1 } };
+        try rcfg.addOutput(&.{ 2, groups }, .float32);
+        const scores = try api.launch1(try mlp.kernel(bf16_rerank), &.{ x, w, ids }, &rcfg);
+        defer api.free(scores);
+        try api.evalAll(&.{ built[0], built[1], scores });
+    } else if (mode == .fast8) {
+        const w = try api.zeros(&.{ 4, 128 }, .int8);
+        defer api.free(w);
+        const sc = try api.zeros(&.{ 1, 4 }, .float16);
+        defer api.free(sc);
+        var bcfg: api.KernelConfig = .{ .grid = .{ 32 * 4, 1, 1 }, .group = .{ 32, 1, 1 } };
+        try bcfg.addOutput(&.{ 4, 4 }, .uint32);
+        try bcfg.addOutput(&.{4}, .float16);
+        const built = try api.launch2(try mlp.kernel(scalar[0]), &.{ w, sc }, &bcfg);
+        defer api.free(built[0]);
+        defer api.free(built[1]);
+        const x = try api.zeros(&.{ 2, 128 }, .bfloat16);
+        defer api.free(x);
+        const ids = try api.zeros(&.{ 2, groups }, .uint32);
+        defer api.free(ids);
+        var rcfg: api.KernelConfig = .{ .grid = .{ 32 * groups, 2, 1 }, .group = .{ 128, 1, 1 } };
+        try rcfg.addOutput(&.{ 2, groups }, .float32);
+        const scores = try api.launch1(try mlp.kernel(specs[5]), &.{ x, w, sc, ids }, &rcfg);
+        defer api.free(scores);
+        try api.evalAll(&.{ built[0], built[1], scores });
+    }
+}
+
+/// Returns `[n, groups]` exact reranked FP32 logits and `[n, groups]` u32 candidate token IDs
+/// for up to `max_dflash2_slots` (16) hidden rows using the cached 2-bit H128 coarse shortlist.
+/// Returns `null` when the output head codec cannot use coarse shortlist or full-head override is active.
+pub fn shortlistCandidates(m: *Model, h: A, allow_bf16_nax: bool) !?Candidates {
+    const o = m.weights.output;
+    const v: c_int = @intCast(m.config.vocab_size);
+    const d: c_int = @intCast(m.config.dim);
+    const n = try mlp.rows(h, d);
+    if (n <= 0 or n > max_dflash2_slots) return error.TensorShape;
+    if (!supportsCoarseMode(o.mode, v, d, allow_bf16_nax) or @import("../io_util.zig").diagEnvOnCached(&full, "SUSHI_LMHEAD_FULL")) {
+        return null;
+    }
+    const pair = (try coarse(m, d, v)) orelse return null;
+    const g1 = o.mode == .fast6_g1;
+    const promoted = if (g1) try api.astype(h, .float32) else api.none;
+    defer api.free(promoted);
+    const x = try fast8.rotateA16Rows(m.s, if (g1) promoted else h);
+    defer api.free(x);
+    const rounded = if (g1) try api.astype(x, .bfloat16) else api.none;
+    defer api.free(rounded);
+    const query = if (g1) rounded else x;
+    const groups = candidateCount(v);
+    const ids_raw = if (n == 1) blk: {
+        var cfg: api.KernelConfig = .{ .grid = .{ 128 * groups, 1, 1 }, .group = .{ 128, 1, 1 } };
+        try cfg.addOutput(&.{groups}, .uint32);
+        const flat = try api.launch1(try mlp.kernel(specs[1]), &.{ query, pair[0], pair[1] }, &cfg);
+        defer api.free(flat);
+        break :blk try api.reshape(flat, &.{ 1, groups });
+    } else try coarseBatch(query, pair, groups, n);
+    errdefer api.free(ids_raw);
+    const scores_raw = try rerankDraft(m, if (o.mode == .bf16) h else x, ids_raw, groups, n);
+    errdefer api.free(scores_raw);
+    if (n == 1) {
+        const scores_2d = try api.reshape(scores_raw, &.{ 1, groups });
+        api.free(scores_raw);
+        return .{ .scores = scores_2d, .ids = ids_raw };
+    }
+    return .{ .scores = scores_raw, .ids = ids_raw };
 }
 
 fn pickRows(scores: A, ids: ?A, vocab: u32, out: []Pick) !void {

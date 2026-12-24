@@ -17,6 +17,8 @@ const sampler = @import("../sampler.zig");
 const spec = @import("../spec_commit.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const mlp = @import("mistral5_mlp.zig");
+const shortlist = @import("mistral5_shortlist.zig");
+const msl = @import("msl.zig").dflash2;
 const types = @import("mistral5_types.zig");
 const state = @import("mistral5_state.zig");
 
@@ -24,10 +26,16 @@ const Arr = api.Arr;
 const Allocator = std.mem.Allocator;
 
 pub const env_dir = "SUSHI_M5_DFLASH2_DIR";
+pub const env_block = "SUSHI_M5_DFLASH2_BLOCK";
+pub const env_full_lmhead = "SUSHI_M5_DFLASH2_FULL_LMHEAD";
 pub const max_layers: usize = state.max_dflash2_layers;
 pub const max_target_layers: usize = state.max_dflash2_targets;
 pub const max_block_size: usize = 32;
+pub const min_configured_block: u32 = 4;
+pub const max_configured_block: u32 = @intCast(types.verify_max);
 pub const max_selector_top_k: usize = 64;
+pub const max_selector_gpu_rank: u32 = 512;
+const kv_min_cap: usize = 1024;
 
 /// Owned by `mistral5_forward.o` (and `host_tier` via `forward_host_policy_exports.zig`)
 /// so `--dflash2 <dir>` has a single canonical storage slot with zero cross-unit duplication.
@@ -51,6 +59,37 @@ pub fn configuredDir() ?[]const u8 {
     const env = std.c.getenv(env_dir) orelse return null;
     const span = std.mem.span(env);
     return if (span.len > 0) span else null;
+}
+
+/// Parses an explicit `SUSHI_M5_DFLASH2_BLOCK` override (`4..16`), clamping into `[4, verify_max]`.
+pub fn parseBlockSize(raw: ?[]const u8) ?u32 {
+    const s = std.mem.trim(u8, raw orelse return null, " \t\r\n");
+    if (s.len == 0) return null;
+    const v = std.fmt.parseInt(u32, s, 10) catch return null;
+    if (v == 0) return null;
+    return std.math.clamp(v, min_configured_block, max_configured_block);
+}
+
+/// Explicit `SUSHI_M5_DFLASH2_BLOCK` override if set in the environment, else `null`.
+pub fn configuredBlockOverride() ?u32 {
+    const raw = std.c.getenv(env_block) orelse return null;
+    return parseBlockSize(std.mem.span(raw));
+}
+
+/// Effective DFlash2 verify block size (`1` anchor + `block - 1` drafts), defaulting to
+/// `min(cfg_block, verify_max)` (= 16 for Nano DFlash2) and honoring `SUSHI_M5_DFLASH2_BLOCK=4..16`.
+pub fn effectiveBlockSize(cfg_block: u32) u32 {
+    const cap = @min(cfg_block, max_configured_block);
+    if (cap < 2) return 2;
+    if (configuredBlockOverride()) |ov| return @min(ov, cap);
+    return cap;
+}
+
+/// When `SUSHI_M5_DFLASH2_FULL_LMHEAD=1`, bypasses the 2-bit H128 coarse shortlist and scores all
+/// `vocab_size` logits via `m.lmHead` (still using GPU top-K + GPU CandidateSelector).
+pub fn fullLmHeadEnabled() bool {
+    const raw = std.c.getenv(env_full_lmhead) orelse return false;
+    return @import("../io_util.zig").diagEnvValueOn(raw);
 }
 
 pub const LayerType = enum(u8) {
@@ -435,17 +474,17 @@ pub const ConvW = struct {
 };
 
 pub const AttnW = struct {
-    q_proj: Arr = api.none,
-    k_proj: Arr = api.none,
-    v_proj: Arr = api.none,
+    /// Fused BF16 `[q_dim + 2 * kv_dim, hidden_size]` (`concat([q_proj, k_proj, v_proj], 0)`).
+    qkv_proj: Arr = api.none,
+    /// Zero-copy contiguous slice `[2 * kv_dim, hidden_size]` into `qkv_proj[q_dim..]` for tap ingest.
+    kv_proj: Arr = api.none,
     o_proj: Arr = api.none,
     q_norm: Arr = api.none,
     k_norm: Arr = api.none,
 
     pub fn deinit(self: *AttnW) void {
-        api.free(self.q_proj);
-        api.free(self.k_proj);
-        api.free(self.v_proj);
+        api.free(self.kv_proj);
+        api.free(self.qkv_proj);
         api.free(self.o_proj);
         api.free(self.q_norm);
         api.free(self.k_norm);
@@ -454,13 +493,12 @@ pub const AttnW = struct {
 };
 
 pub const MlpW = struct {
-    gate_proj: Arr = api.none,
-    up_proj: Arr = api.none,
+    /// Fused BF16 `[2 * intermediate_size, hidden_size]` (`concat([gate_proj, up_proj], 0)`).
+    gate_up_proj: Arr = api.none,
     down_proj: Arr = api.none,
 
     pub fn deinit(self: *MlpW) void {
-        api.free(self.gate_proj);
-        api.free(self.up_proj);
+        api.free(self.gate_up_proj);
         api.free(self.down_proj);
         self.* = .{};
     }
@@ -544,6 +582,9 @@ pub fn loadWeights(allocator: Allocator, io: std.Io, dir_path: []const u8, cfg: 
     var loaded = try st.loadFile(allocator, io, st_path, s);
     defer loaded.deinit();
 
+    const scope = api.enter(s);
+    defer scope.end();
+
     const d: c_int = @intCast(cfg.hidden_size);
     const inter: c_int = @intCast(cfg.intermediate_size);
     const fc_in: c_int = @intCast(cfg.fcInDim());
@@ -574,14 +615,22 @@ pub fn loadWeights(allocator: Allocator, io: std.Io, dir_path: []const u8, cfg: 
         lw.attention_conv.kernel_projection = try takeChecked(&loaded, try std.fmt.bufPrint(&buf, "layers.{d}.attention_conv.kernel_projection.weight", .{li}), &.{ kproj_out, d });
         lw.mlp_conv.base_kernel = try takeChecked(&loaded, try std.fmt.bufPrint(&buf, "layers.{d}.mlp_conv.base_kernel", .{li}), &.{ 2, ksz, d });
         lw.mlp_conv.kernel_projection = try takeChecked(&loaded, try std.fmt.bufPrint(&buf, "layers.{d}.mlp_conv.kernel_projection.weight", .{li}), &.{ kproj_out, d });
-        lw.self_attn.q_proj = try takeChecked(&loaded, try std.fmt.bufPrint(&buf, "layers.{d}.self_attn.q_proj.weight", .{li}), &.{ qd, d });
-        lw.self_attn.k_proj = try takeChecked(&loaded, try std.fmt.bufPrint(&buf, "layers.{d}.self_attn.k_proj.weight", .{li}), &.{ kvd, d });
-        lw.self_attn.v_proj = try takeChecked(&loaded, try std.fmt.bufPrint(&buf, "layers.{d}.self_attn.v_proj.weight", .{li}), &.{ kvd, d });
+        const q_proj = try takeChecked(&loaded, try std.fmt.bufPrint(&buf, "layers.{d}.self_attn.q_proj.weight", .{li}), &.{ qd, d });
+        defer api.free(q_proj);
+        const k_proj = try takeChecked(&loaded, try std.fmt.bufPrint(&buf, "layers.{d}.self_attn.k_proj.weight", .{li}), &.{ kvd, d });
+        defer api.free(k_proj);
+        const v_proj = try takeChecked(&loaded, try std.fmt.bufPrint(&buf, "layers.{d}.self_attn.v_proj.weight", .{li}), &.{ kvd, d });
+        defer api.free(v_proj);
+        lw.self_attn.qkv_proj = try api.concat(&.{ q_proj, k_proj, v_proj }, 0);
+        lw.self_attn.kv_proj = try api.slice(lw.self_attn.qkv_proj, &.{ qd, 0 }, &.{ qd + 2 * kvd, d }, &.{ 1, 1 });
         lw.self_attn.o_proj = try takeChecked(&loaded, try std.fmt.bufPrint(&buf, "layers.{d}.self_attn.o_proj.weight", .{li}), &.{ d, qd });
         lw.self_attn.q_norm = try takeChecked(&loaded, try std.fmt.bufPrint(&buf, "layers.{d}.self_attn.q_norm.weight", .{li}), &.{hd});
         lw.self_attn.k_norm = try takeChecked(&loaded, try std.fmt.bufPrint(&buf, "layers.{d}.self_attn.k_norm.weight", .{li}), &.{hd});
-        lw.mlp.gate_proj = try takeChecked(&loaded, try std.fmt.bufPrint(&buf, "layers.{d}.mlp.gate_proj.weight", .{li}), &.{ inter, d });
-        lw.mlp.up_proj = try takeChecked(&loaded, try std.fmt.bufPrint(&buf, "layers.{d}.mlp.up_proj.weight", .{li}), &.{ inter, d });
+        const gate_proj = try takeChecked(&loaded, try std.fmt.bufPrint(&buf, "layers.{d}.mlp.gate_proj.weight", .{li}), &.{ inter, d });
+        defer api.free(gate_proj);
+        const up_proj = try takeChecked(&loaded, try std.fmt.bufPrint(&buf, "layers.{d}.mlp.up_proj.weight", .{li}), &.{ inter, d });
+        defer api.free(up_proj);
+        lw.mlp.gate_up_proj = try api.concat(&.{ gate_proj, up_proj }, 0);
         lw.mlp.down_proj = try takeChecked(&loaded, try std.fmt.bufPrint(&buf, "layers.{d}.mlp.down_proj.weight", .{li}), &.{ d, inter });
     }
 
@@ -797,6 +846,81 @@ pub const Runtime = struct {
         self.allocator.destroy(self);
     }
 
+    /// Precompiles all 7 DFlash2 custom Metal pipelines and shortlist batch pipelines on tiny dummy
+    /// tensors before `core.seal()` so inference incurs zero late PSO compilations.
+    pub fn warmPipelines(
+        self: *const Runtime,
+        output_mode: @FieldType(@import("mistral5_weights.zig").DenseLin, "mode"),
+        vocab_size: u32,
+        dim: u32,
+    ) !void {
+        const cfg = &self.config;
+        const scope = api.enter(self.s);
+        defer scope.end();
+
+        const b: c_int = 4;
+        const d: c_int = 32;
+        const k_sz: c_int = @intCast(cfg.conv_kernel_size);
+        const g_sz: c_int = @intCast(cfg.conv_group_size);
+        const groups: c_int = @max(@as(c_int, 1), @divTrunc(d, g_sz));
+        const x_gdc = try api.zeros(&.{ b, groups * g_sz }, .bfloat16);
+        defer api.free(x_gdc);
+        const dyn_gdc = try api.zeros(&.{ b, 2 * k_sz * groups }, .bfloat16);
+        defer api.free(dyn_gdc);
+        const base_gdc = try api.zeros(&.{ 2, k_sz, groups * g_sz }, .bfloat16);
+        defer api.free(base_gdc);
+        const gdc0 = try gdcLaunch(x_gdc, dyn_gdc, base_gdc, x_gdc, 0, k_sz, g_sz, false);
+        defer api.free(gdc0);
+        const gdc1 = try gdcLaunch(x_gdc, dyn_gdc, base_gdc, x_gdc, 1, k_sz, g_sz, true);
+        defer api.free(gdc1);
+
+        const gu = try api.zeros(&.{ b, 2 * d }, .bfloat16);
+        defer api.free(gu);
+        const sw = try swigluLaunch(gu);
+        defer api.free(sw);
+
+        const src_k = try api.zeros(&.{ 1, 2, 2, 16 }, .bfloat16);
+        defer api.free(src_k);
+        const dst_k = api.core_mod.handle(try api.core_mod.fresh(.bfloat16, &.{ 1, 2, 4, 16 }));
+        defer api.free(dst_k);
+        const dst_v = api.core_mod.handle(try api.core_mod.fresh(.bfloat16, &.{ 1, 2, 4, 16 }));
+        defer api.free(dst_v);
+        try kvAppendLaunch(src_k, src_k, dst_k, dst_v, 0, 4);
+
+        const q_a = try api.zeros(&.{ 1, 4, 4, 16 }, .bfloat16);
+        defer api.free(q_a);
+        const kb_a = try api.zeros(&.{ 1, 2, 4, 16 }, .bfloat16);
+        defer api.free(kb_a);
+        const attn_y = try attnFusedLaunch(q_a, dst_k, dst_v, kb_a, kb_a, 2, 0, 1, 0.25);
+        defer api.free(attn_y);
+
+        const top_k: c_int = @intCast(@min(cfg.selector_top_k, max_selector_top_k));
+        const sc_dummy = try api.zeros(&.{ 2, @max(top_k, 4) }, .float32);
+        defer api.free(sc_dummy);
+        const id_dummy = try api.zeros(&.{ 2, @max(top_k, 4) }, .uint32);
+        defer api.free(id_dummy);
+        const tk_mapped = try topkLaunch(sc_dummy, id_dummy, top_k);
+        defer api.free(tk_mapped[0]);
+        defer api.free(tk_mapped[1]);
+        const tk_unmapped = try topkLaunch(sc_dummy, null, top_k);
+        defer api.free(tk_unmapped[0]);
+        defer api.free(tk_unmapped[1]);
+
+        const rank: c_int = @intCast(@min(cfg.selector_rank, max_selector_gpu_rank));
+        const gates_d = try api.zeros(&.{ 2, rank }, .bfloat16);
+        defer api.free(gates_d);
+        const cb_d = try api.zeros(&.{ @max(top_k, 4), rank }, .bfloat16);
+        defer api.free(cb_d);
+        const anchor_d = try api.zeros(&.{1}, .uint32);
+        defer api.free(anchor_d);
+        const sel = try selectLaunch(tk_mapped[0], tk_mapped[1], gates_d, cb_d, cb_d, anchor_d);
+        defer api.free(sel[0]);
+        defer api.free(sel[1]);
+
+        try api.evalAll(&.{ gdc0, gdc1, sw, dst_k, dst_v, attn_y, tk_mapped[0], tk_unmapped[0], sel[0], sel[1] });
+        try shortlist.warmDflash2Pipelines(self.s, output_mode, vocab_size, dim);
+    }
+
     /// Concatenates the `n_target_layers` (`[0, 10, 19, 29, 39]`) post-block target readouts
     /// (`[T, dim]` each -> `[T, 5 * dim]`), projects through `fc` (`[3072, 15360]`), and normalizes
     /// with `hidden_norm` (`rms_norm_eps`).
@@ -811,9 +935,47 @@ pub const Runtime = struct {
         return o.result(normed);
     }
 
+    /// Ensures each layer KV buffer has at least `need` sequence capacity, growing geometrically
+    /// so steady-state `ingestPendingTaps` writes only `new_len` tokens in-place (zero O(ctx) concat).
+    fn ensureKvCapacity(self: *const Runtime, df_state: *state.DFlash2State, need: usize) !void {
+        const n_layers = self.config.num_hidden_layers;
+        const n_kv: c_int = @intCast(self.config.num_key_value_heads);
+        const hd: c_int = @intCast(self.config.head_dim);
+        if (n_layers == 0) return;
+        const cur_cap = df_state.kv[0].cap_len;
+        if (need <= cur_cap and df_state.kv[0].k.ctx != null) return;
+        var next_cap: usize = @max(kv_min_cap, cur_cap);
+        while (next_cap < need) next_cap *= 2;
+        const next_cap_c: c_int = std.math.cast(c_int, next_cap) orelse return error.TensorShape;
+        const cached = df_state.cached_len;
+        for (0..n_layers) |li| {
+            const slot = &df_state.kv[li];
+            const new_k = api.core_mod.handle(try api.core_mod.fresh(.bfloat16, &.{ 1, n_kv, next_cap_c, hd }));
+            errdefer api.free(new_k);
+            const new_v = api.core_mod.handle(try api.core_mod.fresh(.bfloat16, &.{ 1, n_kv, next_cap_c, hd }));
+            errdefer api.free(new_v);
+            if (cached > 0 and slot.k.ctx != null and slot.v.ctx != null) {
+                const old_k = try api.slice(slot.k, &.{ 0, 0, 0, 0 }, &.{ 1, n_kv, @intCast(cached), hd }, &.{ 1, 1, 1, 1 });
+                defer api.free(old_k);
+                const old_v = try api.slice(slot.v, &.{ 0, 0, 0, 0 }, &.{ 1, n_kv, @intCast(cached), hd }, &.{ 1, 1, 1, 1 });
+                defer api.free(old_v);
+                const old_kc = try api.contiguous(old_k);
+                defer api.free(old_kc);
+                const old_vc = try api.contiguous(old_v);
+                defer api.free(old_vc);
+                try kvAppendLaunch(old_kc, old_vc, new_k, new_v, 0, next_cap);
+            }
+            api.free(slot.k);
+            api.free(slot.v);
+            slot.k = new_k;
+            slot.v = new_v;
+            slot.cap_len = next_cap;
+        }
+    }
+
     /// Projects newly captured target-layer taps from `df_state.pending_taps` into each DFlash2 layer's
-    /// KV cache (`df_state.kv[0..num_hidden_layers]`), applying `k_norm` and RoPE (layers 0..3; skipped
-    /// on layer 4 per `no_rope_layers=[4]`). Clears `pending_taps` on success.
+    /// pre-allocated KV cache (`df_state.kv[0..num_hidden_layers]`), using fused `kv_proj`, `k_norm`,
+    /// RoPE (layers 0..3; skipped on layer 4 per `no_rope_layers=[4]`), and in-place `kv_append`.
     pub fn ingestPendingTaps(self: *const Runtime, df_state: *state.DFlash2State) !void {
         if (df_state.n_targets == 0) return;
         const n_taps = self.config.n_target_layers;
@@ -827,22 +989,27 @@ pub const Runtime = struct {
         if (shape.len != 2 or shape[0] <= 0) return error.TensorShape;
         const new_len: usize = @intCast(shape[0]);
         const new_len_c: c_int = shape[0];
+        const kv_dim: c_int = @intCast(self.config.kvDim());
         const kv_heads: c_int = @intCast(self.config.num_key_value_heads);
         const hd: c_int = @intCast(self.config.head_dim);
-        const pos_offset: c_int = @intCast(df_state.cached_len);
+        const pos_offset: usize = df_state.cached_len;
+        const pos_offset_c: c_int = @intCast(pos_offset);
+
+        try self.ensureKvCapacity(df_state, pos_offset + new_len);
 
         for (self.weights.layerSlice(), 0..) |*lw, li| {
             var o: Ops = .{ .s = self.s };
             defer o.deinit();
 
-            const k_lin = try o.own(try mlp.linear(target_hidden, lw.self_attn.k_proj));
-            const v_lin = try o.own(try mlp.linear(target_hidden, lw.self_attn.v_proj));
+            const kv_lin = try o.own(try mlp.linear(target_hidden, lw.self_attn.kv_proj));
+            const k_lin = try o.contiguous(try o.slice(kv_lin, 1, 0, kv_dim));
+            const v_lin = try o.contiguous(try o.slice(kv_lin, 1, kv_dim, 2 * kv_dim));
 
             const k_3d = try o.reshape(k_lin, &.{ new_len_c, kv_heads, hd });
             const k_normed = try o.rms(k_3d, lw.self_attn.k_norm, self.config.rms_norm_eps);
             const k_4d = try o.transpose(try o.reshape(k_normed, &.{ 1, new_len_c, kv_heads, hd }), &.{ 0, 2, 1, 3 });
             const k_ready = if (self.config.hasRope(li))
-                try o.own(try api.fastRope(k_4d, hd, false, self.config.rope_theta, 1.0, pos_offset, api.none))
+                try o.own(try api.fastRope(k_4d, hd, false, self.config.rope_theta, 1.0, pos_offset_c, api.none))
             else
                 k_4d;
 
@@ -851,15 +1018,7 @@ pub const Runtime = struct {
             const v_cont = try o.contiguous(v_4d);
 
             const slot = &df_state.kv[li];
-            const next_k = if (slot.k.ctx != null) try api.concat(&.{ slot.k, k_cont }, 2) else try api.retain(k_cont);
-            errdefer api.free(next_k);
-            const next_v = if (slot.v.ctx != null) try api.concat(&.{ slot.v, v_cont }, 2) else try api.retain(v_cont);
-            errdefer api.free(next_v);
-
-            api.free(slot.k);
-            api.free(slot.v);
-            slot.k = next_k;
-            slot.v = next_v;
+            try kvAppendLaunch(k_cont, v_cont, slot.k, slot.v, pos_offset, slot.cap_len);
         }
 
         df_state.n_layers = @intCast(self.config.num_hidden_layers);
@@ -896,29 +1055,30 @@ pub const Runtime = struct {
 
     fn forwardLayer(self: *const Runtime, x_in: Arr, layer_kv: *const state.DFlash2Kv, ctx_len: usize, layer_idx: usize, lw: *const LayerW) !Arr {
         const cfg = &self.config;
+        const k_sz: c_int = @intCast(cfg.conv_kernel_size);
+        const g_sz: c_int = @intCast(cfg.conv_group_size);
         var o: Ops = .{ .s = self.s };
         defer o.deinit();
 
-        // 1. Pre-attention RMSNorm + `attention_conv.prepare`
+        // 1. Pre-attention RMSNorm + fused `attention_conv.prepare` (`sushi_m5_dflash2_gdc`)
         const normed_attn = try o.rms(x_in, lw.input_layernorm, cfg.rms_norm_eps);
-        const attn_prep = try groupedDynamicConvPrepare(&o, normed_attn, &lw.attention_conv, cfg);
+        const attn_dyn = try o.own(try mlp.linear(normed_attn, lw.attention_conv.kernel_projection));
+        const attn_in = try o.own(try gdcLaunch(normed_attn, attn_dyn, lw.attention_conv.base_kernel, normed_attn, 0, k_sz, g_sz, false));
 
-        // 2. DFlash2 cross+self bidirectional block attention
-        const attn_out = try self.dflashAttention(&o, attn_prep.prepared, layer_kv, ctx_len, layer_idx, &lw.self_attn);
+        // 2. Fused QKV + bidirectional GQA Flash-Decoding attention (`sushi_m5_dflash2_attn_p1/p2`) + O proj
+        const attn_out = try self.dflashAttention(&o, attn_in, layer_kv, ctx_len, layer_idx, &lw.self_attn);
 
-        // 3. `attention_conv.finish` + residual
-        const attn_conv_out = try groupedDynamicConvFinish(&o, attn_out, attn_prep.finish_delta, &lw.attention_conv, cfg);
-        const h_mid = try o.binary(.add, x_in, attn_conv_out);
+        // 3. Fused `attention_conv.finish` + residual add (`ADD_RES=true`)
+        const h_mid = try o.own(try gdcLaunch(attn_out, attn_dyn, lw.attention_conv.base_kernel, x_in, 1, k_sz, g_sz, true));
 
-        // 4. Post-attention RMSNorm + `mlp_conv.prepare` + SwiGLU MLP + `mlp_conv.finish` + residual
+        // 4. Post-attention RMSNorm + fused `mlp_conv.prepare` + fused Gate/Up NAX GEMM + fused SwiGLU + Down + fused `mlp_conv.finish` + residual
         const normed_mlp = try o.rms(h_mid, lw.post_attention_layernorm, cfg.rms_norm_eps);
-        const mlp_prep = try groupedDynamicConvPrepare(&o, normed_mlp, &lw.mlp_conv, cfg);
-        const gate = try o.own(try mlp.linear(mlp_prep.prepared, lw.mlp.gate_proj));
-        const up = try o.own(try mlp.linear(mlp_prep.prepared, lw.mlp.up_proj));
-        const swiglu = try o.binary(.mul, try o.silu(gate), up);
+        const mlp_dyn = try o.own(try mlp.linear(normed_mlp, lw.mlp_conv.kernel_projection));
+        const mlp_in = try o.own(try gdcLaunch(normed_mlp, mlp_dyn, lw.mlp_conv.base_kernel, normed_mlp, 0, k_sz, g_sz, false));
+        const gate_up = try o.own(try mlp.linear(mlp_in, lw.mlp.gate_up_proj));
+        const swiglu = try o.own(try swigluLaunch(gate_up));
         const down = try o.own(try mlp.linear(swiglu, lw.mlp.down_proj));
-        const mlp_conv_out = try groupedDynamicConvFinish(&o, down, mlp_prep.finish_delta, &lw.mlp_conv, cfg);
-        const h_out = try o.binary(.add, h_mid, mlp_conv_out);
+        const h_out = try o.own(try gdcLaunch(down, mlp_dyn, lw.mlp_conv.base_kernel, h_mid, 1, k_sz, g_sz, true));
 
         return o.result(h_out);
     }
@@ -934,16 +1094,18 @@ pub const Runtime = struct {
     ) !Arr {
         const cfg = &self.config;
         const b_c: c_int = @intCast(cfg.block_size);
+        const q_dim: c_int = @intCast(cfg.qDim());
+        const kv_dim: c_int = @intCast(cfg.kvDim());
         const n_q: c_int = @intCast(cfg.num_attention_heads);
         const n_kv: c_int = @intCast(cfg.num_key_value_heads);
         const hd: c_int = @intCast(cfg.head_dim);
-        const gqa: c_int = @intCast(cfg.gqaFactor());
         const block_pos: c_int = @intCast(ctx_len);
 
-        // Q/K/V projections for the `block_size` draft tokens
-        const q_lin = try o.own(try mlp.linear(attn_in, aw.q_proj));
-        const k_lin = try o.own(try mlp.linear(attn_in, aw.k_proj));
-        const v_lin = try o.own(try mlp.linear(attn_in, aw.v_proj));
+        // Single fused QKV NAX projection `[B, q_dim + 2 * kv_dim]` BF16
+        const qkv = try o.own(try mlp.linear(attn_in, aw.qkv_proj));
+        const q_lin = try o.contiguous(try o.slice(qkv, 1, 0, q_dim));
+        const k_lin = try o.contiguous(try o.slice(qkv, 1, q_dim, q_dim + kv_dim));
+        const v_lin = try o.contiguous(try o.slice(qkv, 1, q_dim + kv_dim, q_dim + 2 * kv_dim));
 
         // Per-head QK RMSNorm (head_dim=128)
         const q_normed = try o.rms(try o.reshape(q_lin, &.{ b_c, n_q, hd }), aw.q_norm, cfg.rms_norm_eps);
@@ -951,64 +1113,34 @@ pub const Runtime = struct {
 
         const q_4d = try o.transpose(try o.reshape(q_normed, &.{ 1, b_c, n_q, hd }), &.{ 0, 2, 1, 3 });
         const k_blk_4d = try o.transpose(try o.reshape(k_normed, &.{ 1, b_c, n_kv, hd }), &.{ 0, 2, 1, 3 });
-        const v_blk_4d = try o.transpose(try o.reshape(v_lin, &.{ 1, b_c, n_kv, hd }), &.{ 0, 2, 1, 3 });
+        const v_blk_4d = try o.contiguous(try o.transpose(try o.reshape(v_lin, &.{ 1, b_c, n_kv, hd }), &.{ 0, 2, 1, 3 }));
 
         // RoPE on layers 0..3; skipped on layer 4 (`no_rope_layers=[4]`)
         const q_rope = if (cfg.hasRope(layer_idx))
             try o.own(try api.fastRope(q_4d, hd, false, cfg.rope_theta, 1.0, block_pos, api.none))
         else
-            q_4d;
+            try o.contiguous(q_4d);
         const k_blk = if (cfg.hasRope(layer_idx))
             try o.own(try api.fastRope(k_blk_4d, hd, false, cfg.rope_theta, 1.0, block_pos, api.none))
         else
-            k_blk_4d;
+            try o.contiguous(k_blk_4d);
 
-        // Slice cached target context KV to sliding window (4096 on layers 0..3; full on layer 4)
-        var k_all = k_blk;
-        var v_all = v_blk_4d;
-        var k_total: c_int = b_c;
-        if (ctx_len > 0 and layer_kv.k.ctx != null and layer_kv.v.ctx != null) {
-            const win_start: usize = if (cfg.isSliding(layer_idx)) ctx_len -| cfg.sliding_window else 0;
-            const vis_ctx = ctx_len - win_start;
-            const k_ctx = if (win_start > 0)
-                try o.slice(layer_kv.k, 2, @intCast(win_start), @intCast(ctx_len))
-            else
-                layer_kv.k;
-            const v_ctx = if (win_start > 0)
-                try o.slice(layer_kv.v, 2, @intCast(win_start), @intCast(ctx_len))
-            else
-                layer_kv.v;
-            k_all = try o.concat(&.{ k_ctx, k_blk }, 2);
-            v_all = try o.concat(&.{ v_ctx, v_blk_4d }, 2);
-            k_total = @intCast(vis_ctx + cfg.block_size);
-        }
+        // Fused 2-pass BF16 bidirectional GQA Flash-Decoding directly over `layer_kv` + `k_blk/v_blk`
+        const has_ctx = ctx_len > 0 and layer_kv.k.ctx != null and layer_kv.v.ctx != null;
+        const win_start: usize = if (has_ctx and cfg.isSliding(layer_idx)) ctx_len -| cfg.sliding_window else 0;
+        const vis_ctx: usize = if (has_ctx) ctx_len - win_start else 0;
+        const k_total = vis_ctx + cfg.block_size;
+        const parts: usize = attnPartitionCount(k_total);
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
+        const k_ctx = if (has_ctx) layer_kv.k else k_blk;
+        const v_ctx = if (has_ctx) layer_kv.v else v_blk_4d;
 
-        // GQA expansion: `[1, n_kv, K_total, hd]` -> `[n_kv, gqa, K_total, hd]` -> `[1, n_q, K_total, hd]`
-        const k_exp = if (gqa > 1) blk: {
-            const k_b = try o.broadcast(try o.reshape(try o.contiguous(k_all), &.{ n_kv, 1, k_total, hd }), &.{ n_kv, gqa, k_total, hd });
-            break :blk try o.reshape(try o.contiguous(k_b), &.{ 1, n_q, k_total, hd });
-        } else k_all;
-        const v_exp = if (gqa > 1) blk: {
-            const v_b = try o.broadcast(try o.reshape(try o.contiguous(v_all), &.{ n_kv, 1, k_total, hd }), &.{ n_kv, gqa, k_total, hd });
-            break :blk try o.reshape(try o.contiguous(v_b), &.{ 1, n_q, k_total, hd });
-        } else v_all;
-
-        // Bidirectional block-16 attention in FP32 (`is_causal = false`):
-        // every query in the block attends to all `k_total` visible context + block keys.
-        const q_f32 = try o.cast(q_rope, .float32);
-        const k_f32_t = try o.transpose(try o.cast(k_exp, .float32), &.{ 0, 1, 3, 2 });
-        const v_f32 = try o.cast(v_exp, .float32);
-        const inv_sqrt_d = try o.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim))), .float32);
-        const scores = try o.binary(.mul, try o.binary(.mm, q_f32, k_f32_t), inv_sqrt_d);
-        const probs = try o.softmax(scores, -1);
-        const ctx_f32 = try o.binary(.mm, probs, v_f32);
-        const ctx_bf16 = try o.cast(ctx_f32, .bfloat16);
-        const ctx_flat = try o.reshape(try o.contiguous(try o.transpose(ctx_bf16, &.{ 0, 2, 1, 3 })), &.{ b_c, n_q * hd });
+        const ctx_flat = try o.own(try attnFusedLaunch(q_rope, k_ctx, v_ctx, k_blk, v_blk_4d, vis_ctx, win_start, parts, scale));
         return o.own(try mlp.linear(ctx_flat, aw.o_proj));
     }
 
-    /// Runs one DFlash2 block-diffusion draft round, returning up to `min(limit, block_size - 1)`
-    /// drafted tokens selected via the target `lm_head` + low-rank `CandidateSelector`.
+    /// Runs one DFlash2 block-diffusion draft round, returning up to `min(limit, effectiveBlockSize - 1)`
+    /// drafted tokens selected via coarse shortlist (or full `lm_head`) + GPU top-K + GPU `CandidateSelector`.
     pub fn draft(self: *const Runtime, m: anytype, req: *state.Request, pending: u32, limit: usize) !types.Draft {
         return self.draftImpl(m, req, pending, limit, null);
     }
@@ -1039,47 +1171,96 @@ pub const Runtime = struct {
 
     fn draftImpl(self: *const Runtime, m: anytype, req: *state.Request, pending: u32, limit: usize, sample_opt: ?SampleOpts) !types.Draft {
         const cfg = &self.config;
-        const cap = @min(limit, cfg.draftSlots());
+        const eff_slots: usize = effectiveBlockSize(cfg.block_size) - 1;
+        const cap = @min(limit, @min(eff_slots, cfg.draftSlots()));
         if (cap == 0) {
             const ids = try m.allocator.alloc(u32, 1);
             ids[0] = pending;
             return .{ .allocator = m.allocator, .ids = ids, .conf = &.{}, .logits = &.{} };
         }
 
-        // 1. Flush any newly captured target-layer block_readout taps into the DFlash2 KV cache.
+        // 1. Flush any newly captured target-layer block_readout taps into the pre-allocated DFlash2 KV cache.
         try self.ingestPendingTaps(&req.dflash2);
 
-        // 2. Build `[pending, mask_token_id, ..., mask_token_id]` and embed via target `tok_embeddings`.
+        // 2. Build `[pending, mask_token_id, ..., mask_token_id]` (always trained `cfg.block_size`) and embed.
         var block_ids_buf: [max_block_size]u32 = undefined;
         const block_ids = try buildBlockInputIds(pending, cfg.block_size, cfg.mask_token_id, &block_ids_buf);
         const block_emb = try m.embed(block_ids);
         defer api.free(block_emb);
 
-        // 3. Run the 5-layer DFlash2 forward graph -> `[block_size, hidden_size]` BF16.
+        // 3. Run the 5-layer fused DFlash2 forward graph -> `[block_size, hidden_size]` BF16.
         const hidden_all = try self.forwardHidden(&req.dflash2, block_emb);
         defer api.free(hidden_all);
 
         // 4. Slice predicted future positions `1 .. 1 + cap` -> `[cap, hidden_size]` BF16
-        //    and project through target `lm_head` + `CandidateSelector.hidden_projection`.
+        //    and project `CandidateSelector.hidden_projection` in BF16.
         const pred_hidden = try types.rows(hidden_all, 1, 1 + cap);
         defer api.free(pred_hidden);
-
-        const logits_arr = try m.lmHead(pred_hidden);
-        defer api.free(logits_arr);
         const gates_bf16 = try mlp.linear(pred_hidden, self.weights.selector.hidden_projection);
         defer api.free(gates_bf16);
+
+        const top_k: usize = @min(cfg.selector_top_k, max_selector_top_k);
+
+        // 5. Fast GPU path (greedy / point-mass drafting):
+        //    shortlist (or full lmHead) -> GPU top-K -> fused GPU CandidateSelector -> SINGLE 124-byte host read!
+        if (sample_opt == null and cfg.selector_rank <= max_selector_gpu_rank) {
+            const topk_pair = blk: {
+                if (!fullLmHeadEnabled()) {
+                    if (try shortlist.shortlistCandidates(m, pred_hidden, true)) |cand| {
+                        defer cand.deinit();
+                        break :blk try topkLaunch(cand.scores, cand.ids, @intCast(top_k));
+                    }
+                }
+                const logits_arr = try m.lmHead(pred_hidden);
+                defer api.free(logits_arr);
+                break :blk try topkLaunch(logits_arr, null, @intCast(top_k));
+            };
+            defer api.free(topk_pair[0]);
+            defer api.free(topk_pair[1]);
+
+            const anchor_arr = try api.newData(&pending, &.{1}, .uint32);
+            defer api.free(anchor_arr);
+            const selected = try selectLaunch(
+                topk_pair[0],
+                topk_pair[1],
+                gates_bf16,
+                self.weights.selector.predecessor_codebook,
+                self.weights.selector.successor_codebook,
+                anchor_arr,
+            );
+            defer api.free(selected[0]);
+            defer api.free(selected[1]);
+
+            // Single CPU-GPU sync returning ONLY `[cap + 1] u32` IDs + `[cap] f32` confidences (~124 B).
+            try api.evalAll(&selected);
+            const ids_host = try api.hostResult(u32, selected[0], cfg.draft_vocab_size);
+            const conf_host = try api.hostResult(f32, selected[1], null);
+            if (ids_host.len != cap + 1 or conf_host.len != cap) return error.TensorShape;
+            const out_ids = try m.allocator.dupe(u32, ids_host);
+            errdefer m.allocator.free(out_ids);
+            const out_conf = try m.allocator.dupe(f32, conf_host);
+            return .{
+                .allocator = m.allocator,
+                .ids = out_ids,
+                .conf = out_conf,
+                .logits = &.{},
+            };
+        }
+
+        // 6. Full-vocab host path (stochastic sampled drafting needing full `[cap, vocab]` `Draft.logits`,
+        //    or custom models with `selector_rank > 512`).
+        const logits_arr = try m.lmHead(pred_hidden);
+        defer api.free(logits_arr);
         const gates_f32 = try api.astype(gates_bf16, .float32);
         defer api.free(gates_f32);
 
         try api.evalAll(&.{ logits_arr, gates_f32 });
         const vocab: usize = cfg.draft_vocab_size;
         const rank: usize = cfg.selector_rank;
-        const top_k: usize = @min(cfg.selector_top_k, max_selector_top_k);
         const logits_host = try api.data(f32, logits_arr);
         const gates_host = try api.data(f32, gates_f32);
         if (logits_host.len != cap * vocab or gates_host.len != cap * rank) return error.TensorShape;
 
-        // 5. Extract top-K unary candidates per slot and gather ONLY the needed codebook rows on GPU.
         var topk: [max_block_size][max_selector_top_k]TopKEntry = undefined;
         var gather_ids: [1 + max_block_size * max_selector_top_k]u32 = undefined;
         var gather_len: usize = 0;
@@ -1095,7 +1276,6 @@ pub const Runtime = struct {
             }
         }
 
-        // Gather predecessor & successor codebook vectors for `[anchor, slot0_topK, ..., slot{cap-1}_topK]`.
         const pred_vecs_arr, const succ_vecs_arr = blk: {
             var o: Ops = .{ .s = self.s };
             defer o.deinit();
@@ -1117,7 +1297,6 @@ pub const Runtime = struct {
         const succ_host = try api.data(f32, succ_vecs_arr);
         if (pred_host.len != gather_len * rank or succ_host.len != gather_len * rank) return error.TensorShape;
 
-        // 6. Linear-chain CandidateSelector decoding across slots `0..cap-1`.
         const out_ids = try m.allocator.alloc(u32, cap + 1);
         errdefer m.allocator.free(out_ids);
         const out_conf = try m.allocator.alloc(f32, cap);
@@ -1126,7 +1305,7 @@ pub const Runtime = struct {
         errdefer if (sample_opt != null) m.allocator.free(out_logits);
 
         out_ids[0] = pending;
-        var prev_gather_idx: usize = 0; // index 0 holds `anchor = pending`
+        var prev_gather_idx: usize = 0;
         var adj_scores: [max_selector_top_k]f32 = undefined;
 
         for (0..cap) |t| {
@@ -1149,7 +1328,6 @@ pub const Runtime = struct {
             if (sample_opt) |so| {
                 const dst_row = out_logits[t * vocab ..][0..vocab];
                 @memcpy(dst_row, logits_host[t * vocab ..][0..vocab]);
-                // Apply selector bilinear adjustment to the top-K candidates in the sampled distribution.
                 for (0..top_k) |ki| dst_row[topk[t][ki].id] = adj_scores[ki];
                 var q = try spec.FilteredRow.init(m.allocator, dst_row, null, so.sampling);
                 defer q.deinit(m.allocator);
@@ -1158,7 +1336,6 @@ pub const Runtime = struct {
                 const p = std.math.clamp(q.probOf(dst_row, null, picked), 1e-12, 1.0 - 1e-12);
                 out_ids[t + 1] = picked;
                 out_conf[t] = @floatCast(std.math.clamp(@log(p / (1.0 - p)), -12.0, 12.0));
-                // Track predecessor index if sampled token is in top-K; otherwise fall back to best_k.
                 prev_gather_idx = slot_base + best_k;
                 for (0..top_k) |ki| {
                     if (topk[t][ki].id == picked) {
@@ -1182,56 +1359,140 @@ pub const Runtime = struct {
     }
 };
 
-const ConvPrep = struct {
-    prepared: Arr,
-    finish_delta: Arr,
-};
+// ── Fused Metal kernel launchers ────────────────────────────────────────────────────────────────
 
-fn groupedDynamicConvPrepare(o: *Ops, x: Arr, conv: *const ConvW, cfg: *const Config) !ConvPrep {
-    const b_c: c_int = @intCast(cfg.block_size);
-    const k_c: c_int = @intCast(cfg.conv_kernel_size);
-    const g_c: c_int = @intCast(cfg.convGroups());
-    const half: c_int = k_c * g_c;
-
-    const dyn_flat = try o.own(try mlp.linear(x, conv.kernel_projection));
-    const prep_delta = try o.reshape(try o.contiguous(try o.slice(dyn_flat, 1, 0, half)), &.{ b_c, k_c, g_c });
-    const finish_delta = try o.reshape(try o.contiguous(try o.slice(dyn_flat, 1, half, 2 * half)), &.{ b_c, k_c, g_c });
-
-    const base_prep = try o.reshape(try o.slice(conv.base_kernel, 0, 0, 1), &.{ k_c, g_c, @intCast(cfg.conv_group_size) });
-    const prepared = try groupedDynamicConvolve(o, x, prep_delta, base_prep, cfg);
-    return .{ .prepared = prepared, .finish_delta = finish_delta };
+fn attnPartitionCount(k_total: usize) usize {
+    if (k_total >= 2048) return 16;
+    if (k_total >= 256) return 8;
+    return 1;
 }
 
-fn groupedDynamicConvFinish(o: *Ops, x: Arr, finish_delta: Arr, conv: *const ConvW, cfg: *const Config) !Arr {
-    const k_c: c_int = @intCast(cfg.conv_kernel_size);
-    const g_c: c_int = @intCast(cfg.convGroups());
-    const base_finish = try o.reshape(try o.slice(conv.base_kernel, 0, 1, 2), &.{ k_c, g_c, @intCast(cfg.conv_group_size) });
-    return groupedDynamicConvolve(o, x, finish_delta, base_finish, cfg);
+pub fn gdcLaunch(x: Arr, dyn: Arr, base: Arr, res: Arr, half_idx: c_int, k_sz: c_int, g_sz: c_int, add_res: bool) !Arr {
+    const sh = api.getShape(x);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0) return error.TensorShape;
+    const b = sh[0];
+    const d = sh[1];
+    var cfg: api.KernelConfig = .{
+        .grid = .{ d, b, 1 },
+        .group = .{ @min(d, 256), 1, 1 },
+    };
+    try cfg.addOutput(&.{ b, d }, .bfloat16);
+    try cfg.addTemplate("HALF", .{ .int = half_idx });
+    try cfg.addTemplate("K_SZ", .{ .int = k_sz });
+    try cfg.addTemplate("G_SZ", .{ .int = g_sz });
+    try cfg.addTemplate("ADD_RES", .{ .boolean = add_res });
+    return api.launch1(try mlp.kernel(msl.gdc_spec), &.{ x, dyn, base, res }, &cfg);
 }
 
-fn groupedDynamicConvolve(o: *Ops, x: Arr, dyn: Arr, base: Arr, cfg: *const Config) !Arr {
-    const b_c: c_int = @intCast(cfg.block_size);
-    const d_c: c_int = @intCast(cfg.hidden_size);
-    const k_c: c_int = @intCast(cfg.conv_kernel_size);
-    const g_c: c_int = @intCast(cfg.convGroups());
-    const gs_c: c_int = @intCast(cfg.conv_group_size);
+pub fn swigluLaunch(gate_up: Arr) !Arr {
+    const sh = api.getShape(gate_up);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0 or @rem(sh[1], 2) != 0) return error.TensorShape;
+    const b = sh[0];
+    const inter = @divExact(sh[1], 2);
+    var cfg: api.KernelConfig = .{
+        .grid = .{ inter, b, 1 },
+        .group = .{ @min(inter, 256), 1, 1 },
+    };
+    try cfg.addOutput(&.{ b, inter }, .bfloat16);
+    return api.launch1(try mlp.kernel(msl.swiglu_spec), &.{gate_up}, &cfg);
+}
 
-    const blocks = try o.reshape(x, &.{ b_c, g_c, gs_c });
-    var acc: Arr = api.none;
-    var offset: c_int = 0;
-    while (offset < k_c and offset < b_c) : (offset += 1) {
-        const vals = if (offset == 0) blocks else blk: {
-            const pad = try o.zeros(&.{ offset, g_c, gs_c }, .bfloat16);
-            const shifted = try o.slice(blocks, 0, 0, b_c - offset);
-            break :blk try o.concat(&.{ pad, shifted }, 0);
-        };
-        const base_tap = try o.reshape(try o.slice(base, 0, offset, offset + 1), &.{ 1, g_c, gs_c });
-        const dyn_tap = try o.reshape(try o.contiguous(try o.slice(dyn, 1, offset, offset + 1)), &.{ b_c, g_c, 1 });
-        const eff_w = try o.binary(.add, base_tap, dyn_tap);
-        const term = try o.binary(.mul, eff_w, vals);
-        acc = if (offset == 0) term else try o.binary(.add, acc, term);
-    }
-    return o.reshape(acc, &.{ b_c, d_c });
+pub fn kvAppendLaunch(src_k: Arr, src_v: Arr, dst_k: Arr, dst_v: Arr, pos_off: usize, cap_len: usize) !void {
+    const sh = api.getShape(src_k);
+    if (sh.len != 4 or sh[0] != 1 or sh[1] <= 0 or sh[2] <= 0 or sh[3] <= 0) return error.TensorShape;
+    const n_kv = sh[1];
+    const new_len = sh[2];
+    const hd = sh[3];
+    const meta_vals = [2]u32{ @intCast(pos_off), @intCast(cap_len) };
+    const meta = try api.newData(&meta_vals, &.{2}, .uint32);
+    defer api.free(meta);
+    const total_x = new_len * hd;
+    var cfg: api.KernelConfig = .{
+        .grid = .{ total_x, n_kv, 1 },
+        .group = .{ @min(total_x, 256), 1, 1 },
+    };
+    try cfg.addOutput(&.{ 1, n_kv, @intCast(cap_len), hd }, .bfloat16);
+    try cfg.addOutput(&.{ 1, n_kv, @intCast(cap_len), hd }, .bfloat16);
+    var outs = [_]Arr{ dst_k, dst_v };
+    try api.launchInPlace(try mlp.kernel(msl.kv_append_spec), &.{ src_k, src_v, meta }, &cfg, &outs);
+}
+
+pub fn attnFusedLaunch(
+    q: Arr,
+    k_ctx: Arr,
+    v_ctx: Arr,
+    k_blk: Arr,
+    v_blk: Arr,
+    vis_ctx: usize,
+    k_start: usize,
+    parts: usize,
+    scale: f32,
+) !Arr {
+    const qsh = api.getShape(q);
+    if (qsh.len != 4 or qsh[0] != 1 or qsh[1] <= 0 or qsh[2] <= 0 or qsh[3] <= 0 or qsh[3] > 128 or @rem(qsh[3], 4) != 0)
+        return error.TensorShape;
+    const n_q = qsh[1];
+    const b = qsh[2];
+    const hd = qsh[3];
+    const p_c: c_int = @intCast(@max(parts, 1));
+    const meta_vals = [4]u32{
+        @intCast(vis_ctx),
+        @intCast(k_start),
+        @intCast(@max(parts, 1)),
+        @bitCast(scale),
+    };
+    const meta = try api.newData(&meta_vals, &.{4}, .uint32);
+    defer api.free(meta);
+
+    var cfg1: api.KernelConfig = .{
+        .grid = .{ n_q * 128, p_c, 1 },
+        .group = .{ 128, 1, 1 },
+    };
+    try cfg1.addOutput(&.{ p_c, n_q, b, hd }, .float32);
+    try cfg1.addOutput(&.{ p_c, n_q, b }, .float32);
+    try cfg1.addOutput(&.{ p_c, n_q, b }, .float32);
+    const p1 = try api.launch3(try mlp.kernel(msl.attn_p1_spec), &.{ q, k_ctx, v_ctx, k_blk, v_blk, meta }, &cfg1);
+    defer api.free(p1[0]);
+    defer api.free(p1[1]);
+    defer api.free(p1[2]);
+
+    var cfg2: api.KernelConfig = .{
+        .grid = .{ n_q * 32, b, 1 },
+        .group = .{ 32, 1, 1 },
+    };
+    try cfg2.addOutput(&.{ b, n_q * hd }, .bfloat16);
+    return api.launch1(try mlp.kernel(msl.attn_p2_spec), &.{ p1[0], p1[1], p1[2] }, &cfg2);
+}
+
+pub fn topkLaunch(scores: Arr, ids: ?Arr, top_k: c_int) ![2]Arr {
+    const sh = api.getShape(scores);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] < top_k or top_k <= 0 or top_k > @as(c_int, @intCast(max_selector_top_k)))
+        return error.TensorShape;
+    const cap = sh[0];
+    const dummy = if (ids == null) try api.newData(&@as(u32, 0), &.{1}, .uint32) else api.none;
+    defer api.free(dummy);
+    var cfg: api.KernelConfig = .{
+        .grid = .{ 256, cap, 1 },
+        .group = .{ 256, 1, 1 },
+    };
+    try cfg.addOutput(&.{ cap, top_k }, .uint32);
+    try cfg.addOutput(&.{ cap, top_k }, .float32);
+    try cfg.addTemplate("TOP_K", .{ .int = top_k });
+    try cfg.addTemplate("MAPPED", .{ .boolean = ids != null });
+    return api.launch2(try mlp.kernel(msl.topk_spec), &.{ scores, ids orelse dummy }, &cfg);
+}
+
+pub fn selectLaunch(topk_ids: Arr, topk_vals: Arr, gates: Arr, pred_cb: Arr, succ_cb: Arr, anchor: Arr) ![2]Arr {
+    const sh = api.getShape(topk_ids);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0) return error.TensorShape;
+    const cap = sh[0];
+    var cfg: api.KernelConfig = .{
+        .grid = .{ 256, 1, 1 },
+        .group = .{ 256, 1, 1 },
+    };
+    try cfg.addOutput(&.{cap + 1}, .uint32);
+    try cfg.addOutput(&.{cap}, .float32);
+    return api.launch2(try mlp.kernel(msl.select_spec), &.{ topk_ids, topk_vals, gates, pred_cb, succ_cb, anchor }, &cfg);
 }
 
 // ── Unit Tests ──────────────────────────────────────────────────────────────────────────────────
@@ -1598,4 +1859,335 @@ test "mistral5 dflash2 GroupedDynamicCausalConv and CandidateSelector CPU math" 
     try std.testing.expectEqual(@as(u32, 4), top3[0].id);
     try std.testing.expectEqual(@as(u32, 1), top3[1].id);
     try std.testing.expectEqual(@as(u32, 2), top3[2].id);
+}
+
+test "mistral5 dflash2 SUSHI_M5_DFLASH2_BLOCK parses and clamps 4..16 with default 16" {
+    try std.testing.expectEqual(@as(?u32, null), parseBlockSize(null));
+    try std.testing.expectEqual(@as(?u32, null), parseBlockSize(""));
+    try std.testing.expectEqual(@as(?u32, null), parseBlockSize("0"));
+    try std.testing.expectEqual(@as(?u32, null), parseBlockSize("abc"));
+    try std.testing.expectEqual(@as(?u32, 4), parseBlockSize("2"));
+    try std.testing.expectEqual(@as(?u32, 4), parseBlockSize("4"));
+    try std.testing.expectEqual(@as(?u32, 8), parseBlockSize(" 8 "));
+    try std.testing.expectEqual(@as(?u32, 12), parseBlockSize("12"));
+    try std.testing.expectEqual(@as(?u32, 16), parseBlockSize("16"));
+    try std.testing.expectEqual(@as(?u32, 16), parseBlockSize("32"));
+    try std.testing.expectEqual(@as(usize, 1), attnPartitionCount(16));
+    try std.testing.expectEqual(@as(usize, 8), attnPartitionCount(512));
+    try std.testing.expectEqual(@as(usize, 16), attnPartitionCount(4096));
+}
+
+test "mistral5 dflash2 fused GPU kernels match CPU references (GDC, SwiGLU, KV append, Attention, TopK, Selector)" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const toBf16 = struct {
+        fn f(v: f32) u16 {
+            return @truncate(@as(u32, @bitCast(mlp.bf(v))) >> 16);
+        }
+    }.f;
+    const fromBf16 = struct {
+        fn f(bits: u16) f32 {
+            return @bitCast(@as(u32, bits) << 16);
+        }
+    }.f;
+
+    // 1. Fused GroupedDynamicCausalConv (`sushi_m5_dflash2_gdc`): prepare (HALF=0) and finish+residual (HALF=1, ADD_RES=true)
+    {
+        const B = 6;
+        const D = 32;
+        const K = 4;
+        const GS = 16;
+        const G = D / GS;
+        var x_f: [B * D]f32 = undefined;
+        var res_f: [B * D]f32 = undefined;
+        var base_f: [2 * K * D]f32 = undefined;
+        var dyn_f: [B * 2 * K * G]f32 = undefined;
+        var x_bf: [B * D]u16 = undefined;
+        var res_bf: [B * D]u16 = undefined;
+        var base_bf: [2 * K * D]u16 = undefined;
+        var dyn_bf: [B * 2 * K * G]u16 = undefined;
+        var rng = std.Random.DefaultPrng.init(101);
+        const r = rng.random();
+        for (0..B * D) |i| {
+            x_bf[i] = toBf16((@as(f32, @floatFromInt(r.intRangeLessThan(i32, -32, 32)))) / 16.0);
+            res_bf[i] = toBf16((@as(f32, @floatFromInt(r.intRangeLessThan(i32, -32, 32)))) / 16.0);
+            x_f[i] = fromBf16(x_bf[i]);
+            res_f[i] = fromBf16(res_bf[i]);
+        }
+        for (0..2 * K * D) |i| {
+            base_bf[i] = toBf16((@as(f32, @floatFromInt(r.intRangeLessThan(i32, -16, 16)))) / 32.0);
+            base_f[i] = fromBf16(base_bf[i]);
+        }
+        for (0..B * 2 * K * G) |i| {
+            dyn_bf[i] = toBf16((@as(f32, @floatFromInt(r.intRangeLessThan(i32, -16, 16)))) / 32.0);
+            dyn_f[i] = fromBf16(dyn_bf[i]);
+        }
+        const x_a = try api.newData(&x_bf, &.{ B, D }, .bfloat16);
+        defer api.free(x_a);
+        const res_a = try api.newData(&res_bf, &.{ B, D }, .bfloat16);
+        defer api.free(res_a);
+        const base_a = try api.newData(&base_bf, &.{ 2, K, D }, .bfloat16);
+        defer api.free(base_a);
+        const dyn_a = try api.newData(&dyn_bf, &.{ B, 2 * K * G }, .bfloat16);
+        defer api.free(dyn_a);
+
+        // HALF=0 prepare
+        const gpu0 = try gdcLaunch(x_a, dyn_a, base_a, x_a, 0, K, GS, false);
+        defer api.free(gpu0);
+        const got0 = try api.data(u16, gpu0);
+        var dyn_half0: [B * K * G]f32 = undefined;
+        for (0..B) |t| @memcpy(dyn_half0[t * K * G ..][0 .. K * G], dyn_f[t * 2 * K * G ..][0 .. K * G]);
+        var want0: [B * D]f32 = undefined;
+        groupedDynamicConvCpu(&x_f, &dyn_half0, base_f[0 .. K * D], B, D, K, GS, &want0);
+        for (got0, want0) |gb, wf| try std.testing.expectApproxEqAbs(wf, fromBf16(gb), 2e-2);
+
+        // HALF=1 finish + residual
+        const gpu1 = try gdcLaunch(x_a, dyn_a, base_a, res_a, 1, K, GS, true);
+        defer api.free(gpu1);
+        const got1 = try api.data(u16, gpu1);
+        var dyn_half1: [B * K * G]f32 = undefined;
+        for (0..B) |t| @memcpy(dyn_half1[t * K * G ..][0 .. K * G], dyn_f[t * 2 * K * G + K * G ..][0 .. K * G]);
+        var want1: [B * D]f32 = undefined;
+        groupedDynamicConvCpu(&x_f, &dyn_half1, base_f[K * D ..][0 .. K * D], B, D, K, GS, &want1);
+        for (got1, want1, res_f) |gb, wf, rf| try std.testing.expectApproxEqAbs(wf + rf, fromBf16(gb), 2e-2);
+    }
+
+    // 2. Fused SwiGLU (`sushi_m5_dflash2_swiglu`)
+    {
+        const B = 4;
+        const inter = 16;
+        var gu_bf: [B * 2 * inter]u16 = undefined;
+        for (&gu_bf, 0..) |*v, i| v.* = toBf16((@as(f32, @floatFromInt(@as(i32, @intCast(i % 29)) - 14))) / 4.0);
+        const gu_a = try api.newData(&gu_bf, &.{ B, 2 * inter }, .bfloat16);
+        defer api.free(gu_a);
+        const out_a = try swigluLaunch(gu_a);
+        defer api.free(out_a);
+        const got = try api.data(u16, out_a);
+        for (0..B) |t| {
+            for (0..inter) |c| {
+                const g = fromBf16(gu_bf[t * 2 * inter + c]);
+                const u = fromBf16(gu_bf[t * 2 * inter + inter + c]);
+                const want = (g / (1.0 + @exp(-g))) * u;
+                try std.testing.expectApproxEqAbs(want, fromBf16(got[t * inter + c]), 5e-2);
+            }
+        }
+    }
+
+    // 3. Fused KV append (`sushi_m5_dflash2_kv_append`) + Fused 2-pass Bidirectional GQA Attention (`attn_p1/p2`)
+    {
+        const n_q = 6;
+        const n_kv = 2;
+        const gqa = n_q / n_kv;
+        const hd = 32;
+        const cap_len = 16;
+        const ctx_len = 10;
+        const B = 16;
+        const win_start = 4; // simulate sliding window keeping [4..10) = 6 ctx tokens + 16 block tokens
+        const vis_ctx = ctx_len - win_start;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, hd));
+
+        var rng = std.Random.DefaultPrng.init(202);
+        const r = rng.random();
+        var q_bf: [n_q * B * hd]u16 = undefined;
+        var kc_bf: [n_kv * ctx_len * hd]u16 = undefined;
+        var vc_bf: [n_kv * ctx_len * hd]u16 = undefined;
+        var kb_bf: [n_kv * B * hd]u16 = undefined;
+        var vb_bf: [n_kv * B * hd]u16 = undefined;
+        for (&q_bf) |*v| v.* = toBf16(@as(f32, @floatFromInt(r.intRangeLessThan(i32, -16, 16))) / 16.0);
+        for (&kc_bf) |*v| v.* = toBf16(@as(f32, @floatFromInt(r.intRangeLessThan(i32, -16, 16))) / 16.0);
+        for (&vc_bf) |*v| v.* = toBf16(@as(f32, @floatFromInt(r.intRangeLessThan(i32, -16, 16))) / 16.0);
+        for (&kb_bf) |*v| v.* = toBf16(@as(f32, @floatFromInt(r.intRangeLessThan(i32, -16, 16))) / 16.0);
+        for (&vb_bf) |*v| v.* = toBf16(@as(f32, @floatFromInt(r.intRangeLessThan(i32, -16, 16))) / 16.0);
+
+        const q_a = try api.newData(&q_bf, &.{ 1, n_q, B, hd }, .bfloat16);
+        defer api.free(q_a);
+        const kb_a = try api.newData(&kb_bf, &.{ 1, n_kv, B, hd }, .bfloat16);
+        defer api.free(kb_a);
+        const vb_a = try api.newData(&vb_bf, &.{ 1, n_kv, B, hd }, .bfloat16);
+        defer api.free(vb_a);
+
+        // Append ctx in two chunks (6 + 4) into cap_len=16 using `kvAppendLaunch`
+        const dst_k = api.core_mod.handle(try api.core_mod.fresh(.bfloat16, &.{ 1, n_kv, cap_len, hd }));
+        defer api.free(dst_k);
+        const dst_v = api.core_mod.handle(try api.core_mod.fresh(.bfloat16, &.{ 1, n_kv, cap_len, hd }));
+        defer api.free(dst_v);
+        var c1_k: [n_kv * 6 * hd]u16 = undefined;
+        var c1_v: [n_kv * 6 * hd]u16 = undefined;
+        var c2_k: [n_kv * 4 * hd]u16 = undefined;
+        var c2_v: [n_kv * 4 * hd]u16 = undefined;
+        for (0..n_kv) |h| {
+            @memcpy(c1_k[h * 6 * hd ..][0 .. 6 * hd], kc_bf[h * ctx_len * hd ..][0 .. 6 * hd]);
+            @memcpy(c1_v[h * 6 * hd ..][0 .. 6 * hd], vc_bf[h * ctx_len * hd ..][0 .. 6 * hd]);
+            @memcpy(c2_k[h * 4 * hd ..][0 .. 4 * hd], kc_bf[(h * ctx_len + 6) * hd ..][0 .. 4 * hd]);
+            @memcpy(c2_v[h * 4 * hd ..][0 .. 4 * hd], vc_bf[(h * ctx_len + 6) * hd ..][0 .. 4 * hd]);
+        }
+        const a1k = try api.newData(&c1_k, &.{ 1, n_kv, 6, hd }, .bfloat16);
+        defer api.free(a1k);
+        const a1v = try api.newData(&c1_v, &.{ 1, n_kv, 6, hd }, .bfloat16);
+        defer api.free(a1v);
+        const a2k = try api.newData(&c2_k, &.{ 1, n_kv, 4, hd }, .bfloat16);
+        defer api.free(a2k);
+        const a2v = try api.newData(&c2_v, &.{ 1, n_kv, 4, hd }, .bfloat16);
+        defer api.free(a2v);
+        try kvAppendLaunch(a1k, a1v, dst_k, dst_v, 0, cap_len);
+        try kvAppendLaunch(a2k, a2v, dst_k, dst_v, 6, cap_len);
+
+        // Compare both single-partition (P=1) and multi-partition (P=4) GPU attention against exact CPU FP32 reference
+        for ([_]usize{ 1, 4 }) |parts| {
+            const out_a = try attnFusedLaunch(q_a, dst_k, dst_v, kb_a, vb_a, vis_ctx, win_start, parts, scale);
+            defer api.free(out_a);
+            const got = try api.data(u16, out_a);
+            for (0..n_q) |qh| {
+                const kvh = qh / gqa;
+                for (0..B) |bi| {
+                    var scores: [vis_ctx + B]f32 = undefined;
+                    var max_s: f32 = -std.math.inf(f32);
+                    for (0..vis_ctx + B) |ki| {
+                        var dot: f32 = 0;
+                        for (0..hd) |d| {
+                            const qv = fromBf16(q_bf[(qh * B + bi) * hd + d]);
+                            const kv = if (ki < vis_ctx)
+                                fromBf16(kc_bf[(kvh * ctx_len + win_start + ki) * hd + d])
+                            else
+                                fromBf16(kb_bf[(kvh * B + (ki - vis_ctx)) * hd + d]);
+                            dot += qv * kv;
+                        }
+                        scores[ki] = dot * scale;
+                        if (scores[ki] > max_s) max_s = scores[ki];
+                    }
+                    var sum_e: f32 = 0;
+                    for (&scores) |*s| {
+                        s.* = @exp(s.* - max_s);
+                        sum_e += s.*;
+                    }
+                    for (0..hd) |d| {
+                        var acc: f32 = 0;
+                        for (0..vis_ctx + B) |ki| {
+                            const vv = if (ki < vis_ctx)
+                                fromBf16(vc_bf[(kvh * ctx_len + win_start + ki) * hd + d])
+                            else
+                                fromBf16(vb_bf[(kvh * B + (ki - vis_ctx)) * hd + d]);
+                            acc += (scores[ki] / sum_e) * vv;
+                        }
+                        try std.testing.expectApproxEqAbs(acc, fromBf16(got[(bi * n_q + qh) * hd + d]), 2e-2);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. GPU Top-K (`sushi_m5_dflash2_topk`, MAPPED=true & false) + Fused GPU CandidateSelector (`sushi_m5_dflash2_select`)
+    {
+        const cap = 5;
+        const N = 40;
+        const K = 8;
+        const V = 64;
+        const rank = 32;
+        const anchor: u32 = 7;
+
+        var rng = std.Random.DefaultPrng.init(303);
+        const r = rng.random();
+        var sc: [cap * N]f32 = undefined;
+        var cand_ids: [cap * N]u32 = undefined;
+        for (0..cap) |t| {
+            for (0..N) |j| {
+                sc[t * N + j] = @as(f32, @floatFromInt(r.intRangeLessThan(i32, -20, 20))) / 4.0;
+                cand_ids[t * N + j] = @intCast((j * 3 + t * 5) % V);
+            }
+        }
+        // Inject an exact tie on row 0 to verify lowest-ID tie-breaking.
+        sc[0] = 9.5;
+        sc[1] = 9.5;
+        cand_ids[0] = 20;
+        cand_ids[1] = 10;
+
+        const sc_a = try api.newData(&sc, &.{ cap, N }, .float32);
+        defer api.free(sc_a);
+        const ids_a = try api.newData(&cand_ids, &.{ cap, N }, .uint32);
+        defer api.free(ids_a);
+
+        // Mapped top-K parity
+        const tk_m = try topkLaunch(sc_a, ids_a, K);
+        defer api.free(tk_m[0]);
+        defer api.free(tk_m[1]);
+        try api.evalAll(&tk_m);
+        const got_tk_ids = try api.data(u32, tk_m[0]);
+        const got_tk_vals = try api.data(f32, tk_m[1]);
+        // Tie on row 0: id 10 must precede id 20!
+        try std.testing.expectEqual(@as(u32, 10), got_tk_ids[0]);
+        try std.testing.expectEqual(@as(u32, 20), got_tk_ids[1]);
+
+        // Unmapped top-K parity against CPU `extractTopK`
+        const tk_u = try topkLaunch(sc_a, null, K);
+        defer api.free(tk_u[0]);
+        defer api.free(tk_u[1]);
+        try api.evalAll(&tk_u);
+        const got_u_ids = try api.data(u32, tk_u[0]);
+        const got_u_vals = try api.data(f32, tk_u[1]);
+        for (0..cap) |t| {
+            var ref: [K]TopKEntry = undefined;
+            _ = extractTopK(sc[t * N ..][0..N], K, &ref);
+            for (0..K) |ki| {
+                try std.testing.expectEqual(ref[ki].id, got_u_ids[t * K + ki]);
+                try std.testing.expectApproxEqAbs(ref[ki].logit, got_u_vals[t * K + ki], 1e-6);
+            }
+        }
+
+        // Fused GPU CandidateSelector chain parity against CPU `selectorScoreCpu` + `logOddsConfidence`
+        var gates_bf: [cap * rank]u16 = undefined;
+        var pred_bf: [V * rank]u16 = undefined;
+        var succ_bf: [V * rank]u16 = undefined;
+        for (&gates_bf) |*v| v.* = toBf16(@as(f32, @floatFromInt(r.intRangeLessThan(i32, -16, 16))) / 16.0);
+        for (&pred_bf) |*v| v.* = toBf16(@as(f32, @floatFromInt(r.intRangeLessThan(i32, -16, 16))) / 16.0);
+        for (&succ_bf) |*v| v.* = toBf16(@as(f32, @floatFromInt(r.intRangeLessThan(i32, -16, 16))) / 16.0);
+        const gates_a = try api.newData(&gates_bf, &.{ cap, rank }, .bfloat16);
+        defer api.free(gates_a);
+        const pred_a = try api.newData(&pred_bf, &.{ V, rank }, .bfloat16);
+        defer api.free(pred_a);
+        const succ_a = try api.newData(&succ_bf, &.{ V, rank }, .bfloat16);
+        defer api.free(succ_a);
+        const anchor_a = try api.newData(&anchor, &.{1}, .uint32);
+        defer api.free(anchor_a);
+
+        const sel = try selectLaunch(tk_m[0], tk_m[1], gates_a, pred_a, succ_a, anchor_a);
+        defer api.free(sel[0]);
+        defer api.free(sel[1]);
+        try api.evalAll(&sel);
+        const got_ids = try api.data(u32, sel[0]);
+        const got_conf = try api.data(f32, sel[1]);
+        try std.testing.expectEqual(anchor, got_ids[0]);
+
+        var prev_id: u32 = anchor;
+        for (0..cap) |t| {
+            var p_vec: [rank]f32 = undefined;
+            var g_vec: [rank]f32 = undefined;
+            for (0..rank) |d| {
+                p_vec[d] = fromBf16(pred_bf[@as(usize, prev_id) * rank + d]);
+                g_vec[d] = fromBf16(gates_bf[t * rank + d]);
+            }
+            var adj: [K]f32 = undefined;
+            var best_k: usize = 0;
+            var best_sc: f32 = -std.math.inf(f32);
+            for (0..K) |ki| {
+                const cid = got_tk_ids[t * K + ki];
+                var s_vec: [rank]f32 = undefined;
+                for (0..rank) |d| s_vec[d] = fromBf16(succ_bf[@as(usize, cid) * rank + d]);
+                adj[ki] = selectorScoreCpu(got_tk_vals[t * K + ki], &p_vec, &g_vec, &s_vec);
+                if (adj[ki] > best_sc or (adj[ki] == best_sc and cid < got_tk_ids[t * K + best_k])) {
+                    best_sc = adj[ki];
+                    best_k = ki;
+                }
+            }
+            const want_id = got_tk_ids[t * K + best_k];
+            const want_conf = logOddsConfidence(&adj, best_k);
+            try std.testing.expectEqual(want_id, got_ids[t + 1]);
+            try std.testing.expectApproxEqAbs(want_conf, got_conf[t], 1e-4);
+            prev_id = want_id;
+        }
+    }
 }

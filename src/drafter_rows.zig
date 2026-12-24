@@ -1151,3 +1151,44 @@ test "issue #1147: streamed SoloCost 5-sample median rejects SSD-miss spikes and
     try testing.expect(plain_ticks <= 9); // initial probe + periodic reprobes only; zero .plain collapses
     try testing.expectEqual(@as(usize, 0), clamped_rounds);
 }
+
+test "drafter rows: DFlash2 parallel block-16 policy never bails on healthy acceptance, adapts 8..16, and bails only under accept_ewma < 0.5" {
+    var p = Policy.initWithPriors(.{}, 15, .{ .plain_ms = 7.8, .step_ms = 0.55, .draft_ms = 2.4 });
+    const low_conf: [15]f32 = @splat(-1.0);
+    const hi_conf: [15]f32 = @splat(3.0);
+
+    // 1. Healthy warm context (~2.5-6 accepted/round): NEVER bails to plain, adapts verify width 12..16.
+    for (0..20) |_| {
+        try testing.expectEqual(spec_cost_gate.Action.round, p.dflash2Next());
+        const r = p.dflash2VerifyRows(&low_conf, 16, null);
+        try testing.expect(r >= 12 and r <= 16);
+        p.dflash2ObserveRound(3);
+    }
+    try testing.expect(!p.dflash2ShouldBailPlain());
+
+    // High acceptance (>= 4.0 EWMA) opens full 16-row block verify even on moderate conf.
+    for (0..15) |_| p.dflash2ObserveRound(6);
+    try testing.expectEqual(@as(usize, 16), p.dflash2VerifyRows(&low_conf, 16, null));
+    try testing.expectEqual(@as(usize, 16), p.dflash2VerifyRows(&hi_conf, 16, null));
+
+    // Explicit SUSHI_M5_DFLASH2_BLOCK pin is honored directly.
+    try testing.expectEqual(@as(usize, 8), p.dflash2VerifyRows(&hi_conf, 16, 8));
+    try testing.expectEqual(@as(usize, 12), p.dflash2VerifyRows(&low_conf, 16, 12));
+
+    // 2. Sustained terrible acceptance (0 accepted/round) eventually bails after ewma < 0.5,
+    //    skips 16 plain ticks, then re-probes on tick 17 so recovery is immediate.
+    var bad = Policy.initWithPriors(.{}, 15, .{ .plain_ms = 7.8, .step_ms = 0.55, .draft_ms = 2.4 });
+    var rounds: usize = 0;
+    while (!bad.dflash2ShouldBailPlain()) : (rounds += 1) {
+        try testing.expect(rounds < 30);
+        try testing.expectEqual(spec_cost_gate.Action.round, bad.dflash2Next());
+        bad.dflash2ObserveRound(0);
+    }
+    try testing.expect(bad.dflash2_rounds >= Policy.dflash2_bail_min_rounds);
+    try testing.expect(bad.dflash2_accept_ewma < Policy.dflash2_bail_ewma);
+    for (0..Policy.dflash2_bail_reprobe_ticks) |_| {
+        try testing.expectEqual(spec_cost_gate.Action.plain, bad.dflash2Next());
+    }
+    // Tick 17 re-probes a draft round!
+    try testing.expectEqual(spec_cost_gate.Action.round, bad.dflash2Next());
+}

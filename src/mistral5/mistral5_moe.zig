@@ -13,7 +13,7 @@ pub const max_experts: c_int = 512;
 pub const max_top_k: u32 = 16;
 pub const max_latent_dim: c_int = 2048;
 pub const safehighk_min_rows: usize = 2;
-pub const safehighk_max_rows: usize = 12;
+pub const safehighk_max_rows: usize = 16;
 pub const safehighk_flash_dim_threshold: u32 = 4096;
 
 pub const RouteOpts = struct {
@@ -42,8 +42,8 @@ pub const RouteOpts = struct {
 ///   subsequent entries cap NEW experts added per draft row `m >= 1` (last entry repeats for further rows).
 pub const SafeHighKConfig = struct {
     pub const Mode = enum { off, auto, nano, flash, custom };
-    pub const nano_budgets: [safehighk_max_rows]u8 = .{ 10, 4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2 };
-    pub const flash_budgets: [safehighk_max_rows]u8 = .{ 10, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    pub const nano_budgets: [safehighk_max_rows]u8 = .{ 10, 4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 };
+    pub const flash_budgets: [safehighk_max_rows]u8 = .{ 10, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
 
     mode: Mode = .off,
     custom_budgets: [safehighk_max_rows]u8 = nano_budgets,
@@ -98,16 +98,16 @@ pub const SafeHighKConfig = struct {
             n_exp >= top_k and n_exp <= @as(usize, @intCast(max_experts));
     }
 
-    /// Packs draft row budgets `m = 1..11` (8 bits per row) into three 32-bit function constants.
-    pub fn packBudgets(self: SafeHighKConfig, is_flash: bool) [3]i32 {
+    /// Packs draft row budgets `m = 1..15` (8 bits per row) into four 32-bit function constants.
+    pub fn packBudgets(self: SafeHighKConfig, is_flash: bool) [4]i32 {
         const b = self.effectiveBudgets(is_flash);
-        var packed_u: [3]u32 = .{ 0, 0, 0 };
+        var packed_u: [4]u32 = .{ 0, 0, 0, 0 };
         for (1..safehighk_max_rows) |m| {
             const idx = m - 1;
             const shift: u5 = @intCast((idx & 3) * 8);
             packed_u[idx >> 2] |= @as(u32, b[m]) << shift;
         }
-        return .{ @bitCast(packed_u[0]), @bitCast(packed_u[1]), @bitCast(packed_u[2]) };
+        return .{ @bitCast(packed_u[0]), @bitCast(packed_u[1]), @bitCast(packed_u[2]), @bitCast(packed_u[3]) };
     }
 };
 
@@ -309,6 +309,7 @@ pub fn applySafeHighK(routes: [2]A, n_exp: c_int, opts: RouteOpts, sh_cfg: SafeH
     try cfg.addTemplate("B_PACK0", .{ .int = packed_b[0] });
     try cfg.addTemplate("B_PACK1", .{ .int = packed_b[1] });
     try cfg.addTemplate("B_PACK2", .{ .int = packed_b[2] });
+    try cfg.addTemplate("B_PACK3", .{ .int = packed_b[3] });
     return api.launch2(try mlp.kernel(@import("metallib.zig").safehighk), &.{ routes[0], routes[1] }, &cfg);
 }
 
