@@ -461,6 +461,7 @@ const Block = struct {
             .clamp_scale = self.c.clamp_scale,
             .expert_lo = sh.expert_lo,
             .expert_hi = sh.expert_hi,
+            .model_dim = self.c.dim,
         };
         const t_rows = api.getShape(shortcut)[0];
         const n_exp = api.getShape(w.gate.weight)[0];
