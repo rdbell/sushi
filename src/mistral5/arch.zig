@@ -105,9 +105,11 @@ pub const memory_bill = struct {
 };
 
 pub fn shipsHead(io: std.Io, a: std.mem.Allocator, dir: []const u8) bool {
+    if (fwd_call.dflash2Dir() != null) return true;
     var d = std.Io.Dir.cwd().openDir(io, dir, .{}) catch return false;
     defer d.close(io);
-    const raw = d.readFileAlloc(io, types.index_name, a, .limited(64 << 20)) catch return false;
+    const raw = d.readFileAlloc(io, types.index_name, a, .limited(64 << 20)) catch
+        d.readFileAlloc(io, types.store_index_name, a, .limited(64 << 20)) catch return false;
     defer a.free(raw);
     return std.mem.indexOf(u8, raw, "\"mtp_linear.weight\"") != null;
 }
