@@ -1856,7 +1856,7 @@ test "mistral5 SafeHighK GPU kernel matches CPU reference for Nano, Flash, and T
             var w_sum: f32 = 0.0;
             for (0..top_k) |k| {
                 var e = rng.uintLessThan(u32, n_exp);
-                while (picked[e]) e = (e + 1) % n_exp;
+                while (picked[e]) e = (e + 1) % @as(u32, @intCast(n_exp));
                 picked[e] = true;
                 ids_in[m * top_k + k] = e;
                 const w = 0.05 + rng.float(f32);
