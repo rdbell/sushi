@@ -63,6 +63,9 @@ pub const HostPolicySigs = struct {
     pub const modelStreamCacheBias = fn (*const ModelOpaque) f32;
     pub const loadCatalogResidentSplit = fn (std.mem.Allocator, *const CheckpointCatalog, *const ModelConfig, bool, bool, bool, bool) anyerror!?model_weights.ResidentSplit;
     pub const loadStreamedSplit = fn (std.Io, std.mem.Allocator, []const u8, *const ModelConfig) anyerror!?model_weights.ResidentSplit;
+    pub const setDflash2Dir = fn ([]const u8) bool;
+    pub const clearDflash2Dir = fn () void;
+    pub const dflash2Dir = fn () ?[]const u8;
 };
 
 pub const Sigs = struct {
@@ -71,6 +74,7 @@ pub const Sigs = struct {
     pub const modelServedWarmBegin = fn (*ModelOpaque) void;
     pub const modelServedWarmEnd = fn (*ModelOpaque) void;
     pub const modelMtpEnabled = fn (*const ModelOpaque) bool;
+    pub const modelDflash2Enabled = fn (*const ModelOpaque) bool;
     pub const offloadAllocSlot = fn (*OffloadRuntimeOpaque) anyerror!u8;
     pub const offloadFreeSlot = fn (*OffloadRuntimeOpaque, u8) void;
     pub const offloadClearRows = fn (*OffloadRuntimeOpaque, u8, u8, usize, usize) anyerror!void;
@@ -206,6 +210,18 @@ pub fn modelOwn(m: *ModelOpaque) *Request {
 }
 pub fn modelMtpEnabled(m: *const ModelOpaque) bool {
     return call("modelMtpEnabled", .{m});
+}
+pub fn modelDflash2Enabled(m: *const ModelOpaque) bool {
+    return call("modelDflash2Enabled", .{m});
+}
+pub fn setDflash2Dir(dir: []const u8) bool {
+    return callPolicy("setDflash2Dir", .{dir});
+}
+pub fn clearDflash2Dir() void {
+    callPolicy("clearDflash2Dir", .{});
+}
+pub fn dflash2Dir() ?[]const u8 {
+    return callPolicy("dflash2Dir", .{});
 }
 pub fn modelPlainKeepHiddenPtr(m: *ModelOpaque) *bool {
     return call("modelPlainKeepHiddenPtr", .{m});
@@ -344,7 +360,7 @@ pub const drafter = struct {
     pub fn headOf(xfm: *Trunk, enabled: bool, _: ?*anyopaque) ?Head {
         if (!enabled) return null;
         const m = state.ofConst(xfm).model orelse return null;
-        return if (modelMtpEnabled(m)) xfm else null;
+        return if (modelMtpEnabled(m) or modelDflash2Enabled(m)) xfm else null;
     }
 
     pub fn drafterDiag() drafter_rows.Diag {

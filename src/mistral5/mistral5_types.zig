@@ -775,6 +775,7 @@ pub const CoreHookSigs = struct {
     pub const modelServedWarmBegin = fn (*ModelOpaque) void;
     pub const modelServedWarmEnd = fn (*ModelOpaque) void;
     pub const modelMtpEnabled = fn (*const ModelOpaque) bool;
+    pub const modelDflash2Enabled = fn (*const ModelOpaque) bool;
     pub const offloadAllocSlot = fn (*OffloadRuntimeOpaque) anyerror!u8;
     pub const offloadFreeSlot = fn (*OffloadRuntimeOpaque, u8) void;
     pub const offloadClearRows = fn (*OffloadRuntimeOpaque, u8, u8, usize, usize) anyerror!void;

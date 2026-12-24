@@ -51,7 +51,8 @@ pub const Hooks = struct {
 
     pub fn hasHandover(xfm: *Trunk, ctx: *Ctx) bool {
         const m = fwd_call.of(xfm) catch return false;
-        return fwd_call.modelRequest(m, ctx).hidden.ctx != null;
+        const r = fwd_call.modelRequest(m, ctx);
+        return r.hidden.ctx != null or r.dflash2.hasContext();
     }
 
     pub fn draft(xfm: *Trunk, ctx: *Ctx, t1: u32) !Draft {

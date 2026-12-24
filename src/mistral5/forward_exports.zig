@@ -82,6 +82,9 @@ pub const fns = struct {
     pub fn modelMtpEnabled(op: *const ModelOpaque) bool {
         return asModelConst(op).mtp_enabled;
     }
+    pub fn modelDflash2Enabled(op: *const ModelOpaque) bool {
+        return asModelConst(op).dflash2 != null;
+    }
     pub fn offloadAllocSlot(op: *OffloadRuntimeOpaque) anyerror!u8 {
         return asOffload(op).allocSlot();
     }
@@ -225,10 +228,14 @@ pub const fns = struct {
         return m5_mtp.prime(asModel(op), req, pos, embedding, hidden);
     }
     pub fn mtpDraft(op: *ModelOpaque, req: *Request, pending: u32, limit: usize) anyerror!Draft {
-        return m5_mtp.draft(asModel(op), req, pending, limit);
+        const m = asModel(op);
+        if (m.dflash2) |df| return df.draft(m, req, pending, limit);
+        return m5_mtp.draft(m, req, pending, limit);
     }
     pub fn mtpDraftSampled(op: *ModelOpaque, req: *Request, pending: u32, limit: usize, sampling: sampler.SamplingParams, round_root: u64, draw_base: u64) anyerror!Draft {
-        return m5_mtp.draftSampled(asModel(op), req, pending, limit, sampling, round_root, draw_base);
+        const m = asModel(op);
+        if (m.dflash2) |df| return df.draftSampled(m, req, pending, limit, sampling, round_root, draw_base);
+        return m5_mtp.draftSampled(m, req, pending, limit, sampling, round_root, draw_base);
     }
     pub fn mtpDraftBatch(op: *ModelOpaque, reqs: []const *Request, pendings: []const u32, limits: []const usize, drafts_out: []Draft) anyerror!void {
         return m5_mtp.draftBatch(asModel(op), reqs, pendings, limits, drafts_out);

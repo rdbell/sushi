@@ -3,24 +3,42 @@ const std = @import("std");
 const KVQuantConfig = @import("../kv_quant_config.zig").KVQuantConfig;
 const ModelConfig = @import("../model.zig").ModelConfig;
 const flags = @import("../arch/flags.zig");
+const fwd_call = @import("mistral5_forward_call.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 
 // The combined CLI already registers this switch through Qwen.
 const shared_option = @import("../arch/meta.zig").has("qwen4");
-pub const options = if (shared_option) [_]flags.Option{} else [_]flags.Option{
+const dflash2_opt: flags.Option = .{
+    .name = "--dflash2",
+    .takes_value = true,
+    .apply = setDflash2Dir,
+    .expected = "expected path to a DFlash2DraftModel directory",
+};
+pub const options = if (shared_option) [_]flags.Option{
+    dflash2_opt,
+} else [_]flags.Option{
     .{ .name = "--mtp-head-kv-quant", .takes_value = false, .apply = setMtpHeadKvQuant },
+    dflash2_opt,
 };
 
 pub const help = [_]flags.HelpChunk{
     .{ .before = "  --mtp-min-depth", .text = if (shared_option)
-        "                        On Mistral 5, MTP head KV uses sym_i8_gs16 by default.\n"
+        "                        On Mistral 5, MTP head KV uses sym_i8_gs16 by default.\n" ++
+            "  --dflash2 <dir>     Load an external DFlash2DraftModel drafter directory\n" ++
+            "                        for Mistral 5 (or set SUSHI_M5_DFLASH2_DIR=<dir>).\n"
     else
-        "  --mtp-head-kv-quant Store Mistral 5 MTP head KV in sym_i8_gs16 (default).\n" },
+        "  --mtp-head-kv-quant Store Mistral 5 MTP head KV in sym_i8_gs16 (default).\n" ++
+            "  --dflash2 <dir>     Load an external DFlash2DraftModel drafter directory\n" ++
+            "                        for Mistral 5 (or set SUSHI_M5_DFLASH2_DIR=<dir>).\n" },
 };
 
 fn setMtpHeadKvQuant(_: []const u8) bool {
     Trunk.mtpHeadKvQuantFlag().* = true;
     return true;
+}
+
+fn setDflash2Dir(value: []const u8) bool {
+    return fwd_call.setDflash2Dir(value);
 }
 
 pub const think_rank = 1;
@@ -79,4 +97,15 @@ test "mistral5 accepts --mtp-head-kv-quant for the MTP cache only" {
     c.applyRuntimeFlags(Trunk.mtpHeadKvQuantFlag().*);
     try std.testing.expect(c.mtp.?.dsa.fp8_kv_cache);
     try std.testing.expect(!c.dsa.fp8_kv_cache);
+}
+
+test "mistral5 accepts opt-in --dflash2 directory flag" {
+    defer fwd_call.clearDflash2Dir();
+    var i: usize = 0;
+    try std.testing.expectEqual(
+        flags.Parsed.applied,
+        flags.parseOption(&.{ "--dflash2", "/tmp/dflash2-nano" }, &i) orelse return error.UnknownFlag,
+    );
+    try std.testing.expectEqual(@as(usize, 1), i);
+    try std.testing.expectEqualStrings("/tmp/dflash2-nano", fwd_call.dflash2Dir().?);
 }

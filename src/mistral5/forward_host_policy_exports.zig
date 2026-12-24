@@ -16,6 +16,7 @@ const fwd_call = @import("mistral5_forward_call.zig");
 const m5_model = @import("mistral5_model.zig");
 const m5_load = @import("mistral5_load.zig");
 const mtp = @import("mistral5_mtp.zig");
+const dflash2 = @import("mistral5_dflash2.zig");
 const lossless = @import("mistral5_lossless_kernels.zig");
 
 const Trunk = trunk.Trunk;
@@ -66,6 +67,15 @@ pub const fns = struct {
     }
     pub fn loadStreamedSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig) anyerror!?model_weights.ResidentSplit {
         return m5_load.streamedSplit(io_util.local(io), allocator, model_dir, config);
+    }
+    pub fn setDflash2Dir(dir: []const u8) bool {
+        return dflash2.setConfiguredDir(dir);
+    }
+    pub fn clearDflash2Dir() void {
+        dflash2.clearConfiguredDir();
+    }
+    pub fn dflash2Dir() ?[]const u8 {
+        return dflash2.configuredDir();
     }
 };
 
