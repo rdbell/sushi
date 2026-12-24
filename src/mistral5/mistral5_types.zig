@@ -7,6 +7,7 @@
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
+const shared_cell = @import("../shared_cell.zig");
 const unit_call = @import("../unit_call.zig");
 const ModelConfig = @import("../model.zig").ModelConfig;
 const cfg_mod = @import("mistral5_config.zig");
@@ -448,6 +449,325 @@ pub const SnapTakeResult = struct {
     snap_id: u64,
     peer_gdp: ?Arr = null,
 };
+
+// ── Basalt 9-Bin Bayesian Confidence Calibrator for MTP Draft Horizon (opt-in via SUSHI_M5_BAYESIAN_BINS=1) ──
+pub const BayesianCalibrator = struct {
+    /// 9 confidence edges concentrated near 1.0, partitioning [0, 1] into 10 bins.
+    pub const edges = [_]f32{ 0.30, 0.50, 0.65, 0.75, 0.85, 0.90, 0.95, 0.98, 0.995 };
+    pub const num_bins: usize = edges.len + 1;
+    pub const decay: f32 = 0.98;
+    pub const prior_strength: f32 = 10.0;
+    pub const default_surv_cutoff: f32 = 0.15;
+    pub const probe_min_joint_accept: f32 = 0.85;
+    pub const probe_interval: u32 = 8;
+    pub const min_joint_samples: f32 = 4.0;
+    pub const max_pending: usize = 16;
+
+    pub const PendingDraft = struct {
+        req_key: usize = 0,
+        ids: [mtp_max_rows]u32 = @splat(0),
+        conf: [mtp_depth]f32 = @splat(0),
+        draft_len: u8 = 0,
+        verified_len: u8 = 0,
+        verifying: bool = false,
+    };
+
+    lock: std.atomic.Value(bool) = .init(false),
+    env_state: std.atomic.Value(u8) = .init(0),
+    env_enabled: bool = false,
+    env_cutoff_set: bool = false,
+    env_cutoff: f32 = default_surv_cutoff,
+    bin_ok: [num_bins]f32 = @splat(0.0),
+    bin_n: [num_bins]f32 = @splat(0.0),
+    joint_ok: f32 = 0.0,
+    joint_n: f32 = 0.0,
+    stale_rounds: u32 = 0,
+    next_evict: u8 = 0,
+    pending: [max_pending]PendingDraft = @splat(.{}),
+
+    fn acquire(self: *BayesianCalibrator) void {
+        while (self.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn release(self: *BayesianCalibrator) void {
+        self.lock.store(false, .release);
+    }
+
+    pub fn parseBoolEnv(raw: ?[]const u8) bool {
+        const s = std.mem.trim(u8, raw orelse return false, " \t\r\n");
+        if (s.len == 0) return false;
+        return std.mem.eql(u8, s, "1") or
+            std.ascii.eqlIgnoreCase(s, "true") or
+            std.ascii.eqlIgnoreCase(s, "on") or
+            std.ascii.eqlIgnoreCase(s, "yes");
+    }
+
+    pub fn parseSurvCutoff(raw: ?[]const u8) ?f32 {
+        const s = std.mem.trim(u8, raw orelse return null, " \t\r\n");
+        if (s.len == 0) return null;
+        const v = std.fmt.parseFloat(f32, s) catch return null;
+        if (!std.math.isFinite(v) or v <= 0.0 or v >= 1.0) return null;
+        return v;
+    }
+
+    fn ensureEnv(self: *BayesianCalibrator) void {
+        if (self.env_state.load(.acquire) == 2) return;
+        self.acquire();
+        defer self.release();
+        if (self.env_state.load(.monotonic) == 2) return;
+        const raw_en = std.c.getenv("SUSHI_M5_BAYESIAN_BINS");
+        self.env_enabled = parseBoolEnv(if (raw_en) |v| std.mem.span(v) else null);
+        const raw_cut = std.c.getenv("SUSHI_M5_SURV_CUTOFF");
+        if (parseSurvCutoff(if (raw_cut) |v| std.mem.span(v) else null)) |cut| {
+            self.env_cutoff = cut;
+            self.env_cutoff_set = true;
+        }
+        self.env_state.store(2, .release);
+    }
+
+    pub fn sigmoid(conf: f32) f32 {
+        if (!std.math.isFinite(conf)) return 0.0;
+        return 1.0 / (1.0 + @exp(-conf));
+    }
+
+    pub fn binOf(c: f32) usize {
+        const p = if (std.math.isFinite(c)) std.math.clamp(c, 0.0, 1.0) else 0.0;
+        for (edges, 0..) |edge, i| {
+            if (p < edge) return i;
+        }
+        return num_bins - 1;
+    }
+
+    /// Continuous stated-probability Bayesian shrinkage:
+    /// `p_hat = (bin_ok + 10.0 * c) / (bin_n + 10.0)` where `c = sigmoid(conf)`.
+    pub fn predict(self: *const BayesianCalibrator, c: f32) f32 {
+        if (!std.math.isFinite(c)) return 0.0;
+        const p = std.math.clamp(c, 0.0, 1.0);
+        const b = binOf(p);
+        return std.math.clamp((self.bin_ok[b] + prior_strength * p) / (self.bin_n[b] + prior_strength), 0.0, 1.0);
+    }
+
+    pub fn predictLogit(self: *const BayesianCalibrator, conf: f32) f32 {
+        if (!std.math.isFinite(conf)) return 0.0;
+        return self.predict(sigmoid(conf));
+    }
+
+    pub fn observe(self: *BayesianCalibrator, c: f32, accepted: bool) void {
+        if (!std.math.isFinite(c)) return;
+        const p = std.math.clamp(c, 0.0, 1.0);
+        const b = binOf(p);
+        const ok: f32 = if (accepted) 1.0 else 0.0;
+        self.bin_ok[b] = self.bin_ok[b] * decay + ok;
+        self.bin_n[b] = self.bin_n[b] * decay + 1.0;
+        self.joint_ok = self.joint_ok * decay + ok;
+        self.joint_n = self.joint_n * decay + 1.0;
+    }
+
+    pub fn observeLogit(self: *BayesianCalibrator, conf: f32, accepted: bool) void {
+        if (!std.math.isFinite(conf)) return;
+        self.observe(sigmoid(conf), accepted);
+    }
+
+    /// Stopping-time unbiased round update: observes positions `0..min(accepted + 1, conf.len)`.
+    pub fn observeRound(self: *BayesianCalibrator, conf: []const f32, accepted: usize) void {
+        for (conf, 0..) |c, k| {
+            if (k > accepted) break;
+            self.observeLogit(c, k < accepted);
+        }
+    }
+
+    pub fn jointAcceptRate(self: *const BayesianCalibrator) f32 {
+        if (self.joint_n < min_joint_samples) return 0.0;
+        return std.math.clamp(self.joint_ok / self.joint_n, 0.0, 1.0);
+    }
+
+    pub fn effectiveCutoff(plain_ms: f32, step_ms: f32, override: ?f32) f32 {
+        if (override) |v| {
+            if (std.math.isFinite(v) and v > 0.0 and v < 1.0) return v;
+        }
+        if (std.math.isFinite(plain_ms) and std.math.isFinite(step_ms) and plain_ms > 0.0 and step_ms > 0.0) {
+            const cost_ratio = std.math.clamp(step_ms / plain_ms, 0.01, 0.99);
+            return @max(default_surv_cutoff, cost_ratio);
+        }
+        return default_surv_cutoff;
+    }
+
+    /// Starts a draft round; returns a 1-step stale-window probe budget when early-stopping
+    /// has capped the horizon for `probe_interval` rounds while joint acceptance >= 0.85.
+    pub fn beginRound(self: *BayesianCalibrator) u8 {
+        if (self.jointAcceptRate() >= probe_min_joint_accept and self.stale_rounds >= probe_interval) {
+            self.stale_rounds = 0;
+            return 1;
+        }
+        return 0;
+    }
+
+    pub fn endRound(self: *BayesianCalibrator, stopped_early: bool) void {
+        if (stopped_early) {
+            self.stale_rounds +|= 1;
+        } else {
+            self.stale_rounds = 0;
+        }
+    }
+
+    pub fn shouldStop(self: *const BayesianCalibrator, cum_p_hat: *f32, conf: f32, probe_budget: *u8, cutoff: f32) bool {
+        if (!std.math.isFinite(conf)) {
+            cum_p_hat.* = 0.0;
+            return true;
+        }
+        const p_hat = self.predictLogit(conf);
+        cum_p_hat.* *= p_hat;
+        if (cum_p_hat.* < cutoff) {
+            if (probe_budget.* > 0) {
+                probe_budget.* -= 1;
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    pub fn stashDraft(self: *BayesianCalibrator, req_key: usize, ids: []const u32, conf: []const f32) void {
+        if (req_key == 0 or conf.len == 0 or ids.len < 2) return;
+        var dst: ?*PendingDraft = null;
+        for (&self.pending) |*slot| {
+            if (slot.req_key == req_key) {
+                dst = slot;
+                break;
+            }
+            if (slot.req_key == 0 and dst == null) dst = slot;
+        }
+        const slot = dst orelse blk: {
+            const idx = self.next_evict % @as(u8, max_pending);
+            self.next_evict +%= 1;
+            break :blk &self.pending[idx];
+        };
+        const n_ids = @min(ids.len, mtp_max_rows);
+        const n_conf = @min(conf.len, @min(mtp_depth, n_ids -| 1));
+        slot.req_key = req_key;
+        @memcpy(slot.ids[0..n_ids], ids[0..n_ids]);
+        @memcpy(slot.conf[0..n_conf], conf[0..n_conf]);
+        slot.draft_len = @intCast(n_conf);
+        slot.verified_len = 0;
+        slot.verifying = false;
+    }
+
+    pub fn markVerify(self: *BayesianCalibrator, req_key: usize, ids: []const u32) void {
+        if (req_key == 0) return;
+        for (&self.pending) |*slot| {
+            if (slot.req_key != req_key) continue;
+            if (ids.len < 2 or ids[0] != slot.ids[0]) {
+                slot.req_key = 0;
+                slot.verifying = false;
+                return;
+            }
+            const lim = @min(ids.len - 1, @as(usize, slot.draft_len));
+            var matched: usize = 0;
+            while (matched < lim and ids[1 + matched] == slot.ids[1 + matched]) : (matched += 1) {}
+            if (matched == 0) {
+                slot.req_key = 0;
+                slot.verifying = false;
+                return;
+            }
+            slot.verified_len = @intCast(matched);
+            slot.verifying = true;
+            return;
+        }
+    }
+
+    pub fn finishVerify(self: *BayesianCalibrator, req_key: usize, accepted: usize) void {
+        if (req_key == 0) return;
+        for (&self.pending) |*slot| {
+            if (slot.req_key != req_key) continue;
+            const n: usize = if (slot.verifying) slot.verified_len else 0;
+            var conf_copy: [mtp_depth]f32 = undefined;
+            if (n > 0) @memcpy(conf_copy[0..n], slot.conf[0..n]);
+            slot.req_key = 0;
+            slot.verifying = false;
+            if (n > 0) self.observeRound(conf_copy[0..n], accepted);
+            return;
+        }
+    }
+
+    pub fn abortVerify(self: *BayesianCalibrator, req_key: usize) void {
+        if (req_key == 0) return;
+        for (&self.pending) |*slot| {
+            if (slot.req_key == req_key) {
+                slot.req_key = 0;
+                slot.verifying = false;
+                return;
+            }
+        }
+    }
+
+    pub fn beginRoundLocked(self: *BayesianCalibrator) u8 {
+        self.acquire();
+        defer self.release();
+        return self.beginRound();
+    }
+
+    pub fn endRoundLocked(self: *BayesianCalibrator, stopped_early: bool) void {
+        self.acquire();
+        defer self.release();
+        self.endRound(stopped_early);
+    }
+
+    pub fn shouldStopLocked(self: *BayesianCalibrator, cum_p_hat: *f32, conf: f32, probe_budget: *u8, cutoff: f32) bool {
+        self.acquire();
+        defer self.release();
+        return self.shouldStop(cum_p_hat, conf, probe_budget, cutoff);
+    }
+
+    pub fn stashDraftLocked(self: *BayesianCalibrator, req_key: usize, ids: []const u32, conf: []const f32) void {
+        self.acquire();
+        defer self.release();
+        self.stashDraft(req_key, ids, conf);
+    }
+
+    pub fn markVerifyLocked(self: *BayesianCalibrator, req_key: usize, ids: []const u32) void {
+        self.acquire();
+        defer self.release();
+        self.markVerify(req_key, ids);
+    }
+
+    pub fn finishVerifyLocked(self: *BayesianCalibrator, req_key: usize, accepted: usize) void {
+        self.acquire();
+        defer self.release();
+        self.finishVerify(req_key, accepted);
+    }
+
+    pub fn abortVerifyLocked(self: *BayesianCalibrator, req_key: usize) void {
+        self.acquire();
+        defer self.release();
+        self.abortVerify(req_key);
+    }
+};
+
+pub const bayesian_calibrator_cell = shared_cell.SharedOwned(
+    .mistral5_forward,
+    BayesianCalibrator,
+    "mistral5_bayesian_calibrator",
+    .{},
+);
+
+pub fn bayesianCalibrator() *BayesianCalibrator {
+    bayesian_calibrator_cell.keep();
+    return bayesian_calibrator_cell.get();
+}
+
+pub fn bayesianBinsEnabled() bool {
+    const cal = bayesianCalibrator();
+    cal.ensureEnv();
+    return cal.env_enabled;
+}
+
+pub fn bayesianSurvCutoff() ?f32 {
+    const cal = bayesianCalibrator();
+    cal.ensureEnv();
+    return if (cal.env_cutoff_set) cal.env_cutoff else null;
+}
 
 // ── Core hooks exported by `mistral5_forward.o` for `mistral5_state.zig` (`State` & `Request`) ──
 pub const CoreHookSigs = struct {
