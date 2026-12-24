@@ -564,6 +564,7 @@ const Block = struct {
             .clamp_scale = self.c.clamp_scale,
             .expert_lo = sh.expert_lo,
             .expert_hi = sh.expert_hi,
+            .model_dim = self.c.dim,
         };
         const logits = try self.o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
         const rr = try moe_mod.router(logits, w.router_biases, route_opts);
@@ -1340,6 +1341,7 @@ fn expertsImpl(
         .routed_scale = c.moe.routed_scale,
         .top_k = c.moe.top_k,
         .clamp_scale = c.clamp_scale,
+        .model_dim = c.dim,
     };
     const t_rows = api.getShape(shortcut)[0];
     const n_exp = api.getShape(w.gate.weight)[0];
@@ -1351,6 +1353,7 @@ fn expertsImpl(
         .clamp_scale = route_opts.clamp_scale,
         .expert_lo = tp_shard.?.expert_lo,
         .expert_hi = tp_shard.?.expert_hi,
+        .model_dim = c.dim,
     } else route_opts;
     const fuse_router = @TypeOf(sink) == @TypeOf(null) and (w.bank != .streamed or tp_moe) and
         t_rows >= 2 and t_rows <= 4 and moe_mod.gateRouterFits(t_rows, n_exp);
