@@ -436,7 +436,7 @@ const Block = struct {
     const MoePartial = struct { packed_ar: Arr, weights: Arr, rot_up: bool };
     const RoutedLocal = struct { latent_bf16: Arr, weights: Arr, rot_up: bool };
 
-    fn canOverlapShortcutRdma(self: *const Block, ffn: cfg.FfnType, is_capture: bool) bool {
+    pub fn canOverlapShortcutRdma(self: *const Block, ffn: cfg.FfnType, is_capture: bool) bool {
         const has_shortcut = switch (self.w.ffn) {
             .moe => |w| self.c.moe.shortcut_moe and w.shortcut_read_logit != null and w.shortcut_moe_pre_norm != null,
             .none, .dense => false,
@@ -526,7 +526,7 @@ const Block = struct {
         try self.write(self.w.ffn_connection.?, routed_out, shared_out);
     }
 
-    fn mixAndMoeOverlapped(self: *Block, shortcut: Arr) !void {
+    pub fn mixAndMoeOverlapped(self: *Block, shortcut: Arr) !void {
         // Launch mixer local compute + non-blocking TP AllReduce without waiting.
         const mix_local = try self.mixLocal(false);
         var mix_flight = try Flight.start(self.o.s, mix_local);
@@ -1681,10 +1681,10 @@ test "mistral5 shortcut RDMA overlap matches sequential residual semantics and f
             self.record('S');
             return self.x;
         }
-        fn canOverlapShortcutRdma(self: *const @This(), ffn: cfg.FfnType, is_capture: bool) bool {
+        pub fn canOverlapShortcutRdma(self: *const @This(), ffn: cfg.FfnType, is_capture: bool) bool {
             return shortcutRdmaOverlapEligible(ffn, is_capture, true, true, true, self.overlap_on);
         }
-        fn mixAndMoeOverlapped(self: *@This(), shortcut: u32) !void {
+        pub fn mixAndMoeOverlapped(self: *@This(), shortcut: u32) !void {
             self.overlapped_runs += 1;
             self.record('M'); // mixer local + non-blocking RDMA launch (x not updated yet)
             const routed = 10 * shortcut;
