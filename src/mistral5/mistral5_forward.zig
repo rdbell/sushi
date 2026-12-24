@@ -127,8 +127,54 @@ fn projections(o: *Ops, x: Arr, comptime n: usize, layers: [n]W.DenseLin) ![n]Ar
     return out;
 }
 
+fn parseShortcutOverlapEnv(raw: ?[]const u8) bool {
+    const s = raw orelse return false;
+    if (s.len == 0) return false;
+    return std.mem.eql(u8, s, "1") or
+        std.ascii.eqlIgnoreCase(s, "true") or
+        std.ascii.eqlIgnoreCase(s, "on") or
+        std.ascii.eqlIgnoreCase(s, "yes");
+}
+
+var shortcut_rdma_overlap_cache: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
+
+fn shortcutRdmaOverlapEnabled() bool {
+    const cached = shortcut_rdma_overlap_cache.load(.acquire);
+    if (cached != 0) return cached == 2;
+    const raw: ?[]const u8 = if (std.c.getenv("SUSHI_M5_SHORTCUT_RDMA_OVERLAP")) |p| std.mem.span(p) else null;
+    const enabled = parseShortcutOverlapEnv(raw);
+    shortcut_rdma_overlap_cache.store(if (enabled) 2 else 1, .release);
+    return enabled;
+}
+
+fn shortcutRdmaOverlapEligible(
+    ffn: cfg.FfnType,
+    is_capture: bool,
+    tp_on: bool,
+    shard_active: bool,
+    shortcut_moe: bool,
+    env_enabled: bool,
+) bool {
+    return env_enabled and ffn == .moe and !is_capture and tp_on and shard_active and shortcut_moe;
+}
+
+fn ownPair(o: *Ops, pair: [2]Arr) ![2]Arr {
+    const first = o.own(pair[0]) catch |e| {
+        api.free(pair[1]);
+        return e;
+    };
+    const second = try o.own(pair[1]);
+    return .{ first, second };
+}
+
 fn block(b: anytype, ffn: cfg.FfnType, sink: anytype) !void {
     const shortcut = if (ffn == .moe) try b.readShortcut() else null;
+    if (comptime @hasDecl(@TypeOf(b.*), "canOverlapShortcutRdma")) {
+        if (b.canOverlapShortcutRdma(ffn, @TypeOf(sink) != @TypeOf(null))) {
+            try b.mixAndMoeOverlapped(shortcut.?);
+            return;
+        }
+    }
     try b.mix();
     switch (ffn) {
         .none => {},
@@ -388,6 +434,117 @@ const Block = struct {
     }
 
     const MoePartial = struct { packed_ar: Arr, weights: Arr, rot_up: bool };
+    const RoutedLocal = struct { latent_bf16: Arr, weights: Arr, rot_up: bool };
+
+    pub fn canOverlapShortcutRdma(self: *const Block, ffn: cfg.FfnType, is_capture: bool) bool {
+        const has_shortcut = switch (self.w.ffn) {
+            .moe => |w| self.c.moe.shortcut_moe and w.shortcut_read_logit != null and w.shortcut_moe_pre_norm != null,
+            .none, .dense => false,
+        };
+        return shortcutRdmaOverlapEligible(
+            ffn,
+            is_capture,
+            tp.on(),
+            self.shard.isActive(),
+            has_shortcut,
+            shortcutRdmaOverlapEnabled(),
+        );
+    }
+
+    fn routedLocal(self: *Block, shortcut: Arr, shortcut_rot: ?Arr) !RoutedLocal {
+        const w = self.w.ffn.moe;
+        const sh = self.shard;
+        const route_opts: moe_mod.RouteOpts = .{
+            .bias_on_score = self.c.moe.bias_on_score,
+            .routed_scale = self.c.moe.routed_scale,
+            .top_k = self.c.moe.top_k,
+            .clamp_scale = self.c.clamp_scale,
+            .expert_lo = sh.expert_lo,
+            .expert_hi = sh.expert_hi,
+        };
+        const t_rows = api.getShape(shortcut)[0];
+        const n_exp = api.getShape(w.gate.weight)[0];
+        const fuse_router = t_rows >= 2 and t_rows <= 4 and moe_mod.gateRouterFits(t_rows, n_exp);
+        const local_routes = if (fuse_router)
+            try ownPair(self.o, try moe_mod.gateLogitsRouter(shortcut, w.gate.weight, w.router_biases, route_opts))
+        else blk: {
+            const logits = try self.o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
+            break :blk try ownPair(self.o, try moe_mod.router(logits, w.router_biases, route_opts));
+        };
+        const latent = if (shortcut_rot) |sr|
+            try linearMaybeRotated(self.o, sr, w.routed_expert_down_proj, true)
+        else
+            try linear(self.o, shortcut, w.routed_expert_down_proj);
+        const local_latent_f32 = try self.o.own(switch (w.bank) {
+            .streamed => |moe_idx| try (self.stream orelse return error.MissingExpertStream).routedLatentPartial(moe_idx, latent, local_routes[0], local_routes[1], self.c.clamp_scale),
+            .dense, .ragged, .pair1 => try moe_mod.routedLatentPartialFromRoutes(latent, local_routes, @intCast(sh.local_num_experts), w.bank, route_opts),
+        });
+        const local_latent_bf16 = try self.o.cast(local_latent_f32, .bfloat16);
+        const rot_up = w.bank != .streamed and canFuseRotate(latent, w.routed_expert_up_proj);
+        return .{ .latent_bf16 = local_latent_bf16, .weights = local_routes[1], .rot_up = rot_up };
+    }
+
+    fn sharedLocal(self: *Block) !Arr {
+        const w = self.w.ffn.moe;
+        const shared_qa: ?fast6.QuantizedActivation = if (canFuseQuantStreams(self.streams, w.shared_experts.w1))
+            try self.ffnInputQuantized()
+        else
+            null;
+        defer if (shared_qa) |qa| qa.deinit();
+        const rot_shared = shared_qa == null and canFuseRotate(self.streams, w.shared_experts.w1);
+        const shared_in = if (shared_qa == null) try self.ffnInput(rot_shared) else api.none;
+        const up = if (shared_qa) |qa|
+            try linearPreQuant(self.o, qa, w.shared_experts.w1)
+        else
+            try linearMaybeRotated(self.o, shared_in, w.shared_experts.w1, rot_shared);
+        const need_fix = needsSignFix(w.shared_experts.w2, self.sign_fix.shared_w2);
+        return if (!need_fix and canFuseQuant(up, w.shared_experts.w2)) blk: {
+            const qa = try mlp.activateScaledQuantized(up, self.c.clamp_scale);
+            defer qa.deinit();
+            break :blk try linearPreQuant(self.o, qa, w.shared_experts.w2);
+        } else blk: {
+            const rot_w2 = !need_fix and canFuseRotate(up, w.shared_experts.w2);
+            const act = try self_act(self.o, up, self.c.clamp_scale, rot_w2);
+            const fixed_act = if (need_fix) try self.o.binary(.mul, act, self.sign_fix.shared_w2) else act;
+            break :blk try linearMaybeRotated(self.o, fixed_act, w.shared_experts.w2, rot_w2);
+        };
+    }
+
+    fn finishMoeWithRouted(self: *Block, routed: RoutedLocal) !void {
+        const w = self.w.ffn.moe;
+        const shared_partial = try self.sharedLocal();
+        const packed_ar = try self.o.concat(&.{ shared_partial, routed.latent_bf16 }, 1);
+        const summed = try tp.sum(self.o, packed_ar);
+        const dim_c: c_int = @intCast(self.c.dim);
+        const lat_c: c_int = @intCast(self.c.moe.latent_dim);
+        const shared_out = try self.o.contiguous(try self.o.slice(summed, 1, 0, dim_c));
+        const latent_sum_bf16 = try self.o.contiguous(try self.o.slice(summed, 1, dim_c, dim_c + lat_c));
+        const latent_sum_f32 = try self.o.cast(latent_sum_bf16, .float32);
+        const y = try self.o.own(try moe_mod.mixNormRotated(latent_sum_f32, routed.weights, w.routed_expert_norm, self.c.norm_eps, lat_c, 0, routed.rot_up));
+        const routed_out = try linearMaybeRotated(self.o, y, w.routed_expert_up_proj, routed.rot_up);
+        try self.write(self.w.ffn_connection.?, routed_out, shared_out);
+    }
+
+    pub fn mixAndMoeOverlapped(self: *Block, shortcut: Arr) !void {
+        // Launch mixer local compute + non-blocking TP AllReduce without waiting.
+        const mix_local = try self.mixLocal(false);
+        var mix_flight = try Flight.start(self.o.s, mix_local);
+        defer mix_flight.deinit();
+
+        // While the mixer AllReduce traverses the TB5 RDMA wires, execute the entire
+        // local routed MoE branch on GPU from the pre-mixer `shortcut` / `shortcut_rot`.
+        const routed = try self.routedLocal(shortcut, self.shortcut_rot);
+
+        // Commit the routed GPU pass BEFORE binding `y_mix` so Cooler does not hoist
+        // `fence_wait(mix_flight)` ahead of the routed MoE kernels in the same pass.
+        try api.engine.submit();
+
+        // Land the mixer AllReduce and record its residual write before `shared_experts`
+        // reads the post-mixer residual stream, then run the single fused MoE AllReduce.
+        const y_mix = try mix_flight.land(self.o);
+        try self.write(self.w.attention_connection, y_mix, null);
+        try self.finishMoeWithRouted(routed);
+    }
 
     fn moeLocalPartial(self: *Block, shortcut: Arr, shortcut_rot: ?Arr) !MoePartial {
         const w = self.w.ffn.moe;
@@ -1428,4 +1585,120 @@ test "mistral5 A8 fusion preserves the non-NAX dense path and Flash width fallba
     try std.testing.expect(!canFuseQuantDims(8, 5632, w, true));
     try std.testing.expect(canFuseQuantDims(9, 16896, w, true));
     try std.testing.expect(!canFuseQuantDims(9, 24576, w, true));
+}
+
+test "mistral5 shortcut RDMA overlap env parser defaults off and accepts truthy tokens" {
+    try std.testing.expect(!parseShortcutOverlapEnv(null));
+    try std.testing.expect(!parseShortcutOverlapEnv(""));
+    try std.testing.expect(!parseShortcutOverlapEnv("0"));
+    try std.testing.expect(!parseShortcutOverlapEnv("false"));
+    try std.testing.expect(!parseShortcutOverlapEnv("off"));
+    try std.testing.expect(!parseShortcutOverlapEnv("no"));
+    try std.testing.expect(!parseShortcutOverlapEnv("2"));
+    try std.testing.expect(parseShortcutOverlapEnv("1"));
+    try std.testing.expect(parseShortcutOverlapEnv("true"));
+    try std.testing.expect(parseShortcutOverlapEnv("TRUE"));
+    try std.testing.expect(parseShortcutOverlapEnv("on"));
+    try std.testing.expect(parseShortcutOverlapEnv("On"));
+    try std.testing.expect(parseShortcutOverlapEnv("yes"));
+}
+
+test "mistral5 shortcut RDMA overlap cached atomic flag respects cached states" {
+    const saved = shortcut_rdma_overlap_cache.load(.acquire);
+    defer shortcut_rdma_overlap_cache.store(saved, .release);
+
+    shortcut_rdma_overlap_cache.store(1, .release);
+    try std.testing.expect(!shortcutRdmaOverlapEnabled());
+
+    shortcut_rdma_overlap_cache.store(2, .release);
+    try std.testing.expect(shortcutRdmaOverlapEnabled());
+
+    shortcut_rdma_overlap_cache.store(0, .release);
+    const expected = parseShortcutOverlapEnv(if (std.c.getenv("SUSHI_M5_SHORTCUT_RDMA_OVERLAP")) |p| std.mem.span(p) else null);
+    try std.testing.expectEqual(expected, shortcutRdmaOverlapEnabled());
+    try std.testing.expectEqual(@as(u8, if (expected) 2 else 1), shortcut_rdma_overlap_cache.load(.acquire));
+}
+
+test "mistral5 shortcut RDMA overlap eligibility requires MoE TP active shard shortcut and opt-in" {
+    try std.testing.expect(shortcutRdmaOverlapEligible(.moe, false, true, true, true, true));
+    try std.testing.expect(!shortcutRdmaOverlapEligible(.dense, false, true, true, true, true));
+    try std.testing.expect(!shortcutRdmaOverlapEligible(.none, false, true, true, true, true));
+    try std.testing.expect(!shortcutRdmaOverlapEligible(.moe, true, true, true, true, true));
+    try std.testing.expect(!shortcutRdmaOverlapEligible(.moe, false, false, true, true, true));
+    try std.testing.expect(!shortcutRdmaOverlapEligible(.moe, false, true, false, true, true));
+    try std.testing.expect(!shortcutRdmaOverlapEligible(.moe, false, true, true, false, true));
+    try std.testing.expect(!shortcutRdmaOverlapEligible(.moe, false, true, true, true, false));
+}
+
+test "mistral5 shortcut RDMA overlap matches sequential residual semantics and falls back cleanly" {
+    const OverlapProbe = struct {
+        x: u32 = 3,
+        overlap_on: bool = true,
+        overlapped_runs: u32 = 0,
+        seq_mix_runs: u32 = 0,
+        log: [8]u8 = @splat(0),
+        log_len: usize = 0,
+
+        fn record(self: *@This(), tag: u8) void {
+            self.log[self.log_len] = tag;
+            self.log_len += 1;
+        }
+        fn readShortcut(self: *@This()) !u32 {
+            self.record('S');
+            return self.x;
+        }
+        pub fn canOverlapShortcutRdma(self: *const @This(), ffn: cfg.FfnType, is_capture: bool) bool {
+            return shortcutRdmaOverlapEligible(ffn, is_capture, true, true, true, self.overlap_on);
+        }
+        pub fn mixAndMoeOverlapped(self: *@This(), shortcut: u32) !void {
+            self.overlapped_runs += 1;
+            self.record('M'); // mixer local + non-blocking RDMA launch (x not updated yet)
+            const routed = 10 * shortcut;
+            self.record('R'); // routed MoE reads only pre-mixer shortcut while RDMA is in flight
+            self.x += 4;
+            self.record('L'); // land mixer RDMA and update residual streams
+            self.x = routed + self.x;
+            self.record('F'); // shared expert reads post-mixer streams and finishes MoE write
+        }
+        fn mix(self: *@This()) !void {
+            self.seq_mix_runs += 1;
+            self.x += 4;
+        }
+        fn moe(self: *@This(), shortcut: u32, _: anytype) !void {
+            self.x = 10 * shortcut + self.x;
+        }
+        fn dense(self: *@This()) !void {
+            self.x *= 2;
+        }
+    };
+
+    // Overlapped MoE path produces bit-identical state to sequential path (`3 -> 37`)
+    // and executes routed MoE before landing the mixer residual write.
+    var p_ov: OverlapProbe = .{ .overlap_on = true };
+    try block(&p_ov, .moe, null);
+    try std.testing.expectEqual(@as(u32, 37), p_ov.x);
+    try std.testing.expectEqual(@as(u32, 1), p_ov.overlapped_runs);
+    try std.testing.expectEqual(@as(u32, 0), p_ov.seq_mix_runs);
+    try std.testing.expectEqualSlices(u8, "SMRLF", p_ov.log[0..p_ov.log_len]);
+
+    // Non-MoE layers (.none, .dense) and capture sinks bypass overlap cleanly.
+    try block(&p_ov, .none, null);
+    try std.testing.expectEqual(@as(u32, 41), p_ov.x);
+    try block(&p_ov, .dense, null);
+    try std.testing.expectEqual(@as(u32, 90), p_ov.x);
+    try std.testing.expectEqual(@as(u32, 1), p_ov.overlapped_runs);
+    try std.testing.expectEqual(@as(u32, 2), p_ov.seq_mix_runs);
+
+    const DummySink = struct {};
+    var p_cap: OverlapProbe = .{ .overlap_on = true };
+    try block(&p_cap, .moe, DummySink{});
+    try std.testing.expectEqual(@as(u32, 37), p_cap.x);
+    try std.testing.expectEqual(@as(u32, 0), p_cap.overlapped_runs);
+    try std.testing.expectEqual(@as(u32, 1), p_cap.seq_mix_runs);
+
+    var p_off: OverlapProbe = .{ .overlap_on = false };
+    try block(&p_off, .moe, null);
+    try std.testing.expectEqual(@as(u32, 37), p_off.x);
+    try std.testing.expectEqual(@as(u32, 0), p_off.overlapped_runs);
+    try std.testing.expectEqual(@as(u32, 1), p_off.seq_mix_runs);
 }
