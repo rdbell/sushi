@@ -12,6 +12,54 @@ pub const OffloadRuntimeOpaque = types.OffloadRuntimeOpaque;
 pub const GdpCache = types.GdpCache;
 pub const GdpGeometry = types.GdpGeometry;
 pub const GdpReplay = types.GdpReplay;
+pub const max_dflash2_layers: usize = 16;
+pub const max_dflash2_targets: usize = 16;
+
+pub const DFlash2Kv = struct {
+    k: Arr = api.none,
+    v: Arr = api.none,
+
+    pub fn deinit(self: *DFlash2Kv) void {
+        api.free(self.k);
+        api.free(self.v);
+        self.* = .{};
+    }
+};
+
+pub const DFlash2State = struct {
+    pending_taps: [max_dflash2_targets]Arr = @splat(api.none),
+    n_targets: u8 = 0,
+    kv: [max_dflash2_layers]DFlash2Kv = @splat(.{}),
+    n_layers: u8 = 0,
+    cached_len: usize = 0,
+
+    pub fn hasContext(self: *const DFlash2State) bool {
+        return self.cached_len > 0 or self.n_targets > 0;
+    }
+
+    pub fn clearPending(self: *DFlash2State) void {
+        for (&self.pending_taps) |*a| {
+            api.free(a.*);
+            a.* = api.none;
+        }
+        self.n_targets = 0;
+    }
+
+    pub fn reset(self: *DFlash2State) void {
+        self.clearPending();
+        for (&self.kv) |*layer| layer.deinit();
+        self.n_layers = 0;
+        self.cached_len = 0;
+    }
+
+    pub fn residentBytes(self: *const DFlash2State) u64 {
+        var total: u64 = 0;
+        for (self.pending_taps[0..self.n_targets]) |a| total += types.bytes(a);
+        for (self.kv[0..self.n_layers]) |layer| total += types.bytes(layer.k) + types.bytes(layer.v);
+        return total;
+    }
+};
+
 pub const Verify = struct {
     mark_pos: usize,
     gdp_cold: [max_gdp]bool = @splat(false),
@@ -20,6 +68,8 @@ pub const Verify = struct {
     n: usize,
     emb_seq: Arr = api.none,
     hidden_seq: Arr = api.none,
+    dflash2_taps_seq: [max_dflash2_targets]Arr = @splat(api.none),
+    dflash2_n_targets: u8 = 0,
     // The forward slot holds a single post-state and compact replay inputs.
     gdp_state_seq: [max_gdp]GdpReplay = @splat(.{}),
     gdp_hist_seq: [max_gdp]Arr = @splat(api.none),
@@ -43,6 +93,7 @@ pub const Request = struct {
     dim: u32 = 3072,
     cache: Cache = .{},
     hidden: Arr = api.none,
+    dflash2: DFlash2State = .{},
     plain_keep_hidden: bool = true,
     verify: ?Verify = null,
     mtp_enabled: bool = false,
@@ -77,9 +128,10 @@ pub const Request = struct {
     }
 
     pub fn residentBytes(self: *const Request) u64 {
-        var total = self.cache.residentBytes() + types.bytes(self.hidden);
+        var total = self.cache.residentBytes() + types.bytes(self.hidden) + self.dflash2.residentBytes();
         if (self.verify) |*v| {
             total += types.bytes(v.hidden_seq) + types.bytes(v.emb_seq);
+            for (v.dflash2_taps_seq[0..v.dflash2_n_targets]) |a| total += types.bytes(a);
             if (v.hidden.ctx != null and (self.hidden.ctx == null or api.core_mod.storeKey(v.hidden) != api.core_mod.storeKey(self.hidden))) total += types.bytes(v.hidden);
             for (0..v.gdp_count) |i| {
                 const saved = &v.gdp_state_seq[i];
@@ -122,6 +174,11 @@ pub const Request = struct {
             api.free(v.hidden);
             api.free(v.emb_seq);
             api.free(v.hidden_seq);
+            for (&v.dflash2_taps_seq) |*a| {
+                api.free(a.*);
+                a.* = api.none;
+            }
+            v.dflash2_n_targets = 0;
             for (0..v.gdp_count) |i| v.clearSlot(i);
             self.verify = null;
         }
@@ -131,6 +188,7 @@ pub const Request = struct {
         self.dropVerify();
         api.free(self.hidden);
         self.hidden = api.none;
+        self.dflash2.reset();
         self.cache.reset();
         self.last_kvp_restored_entry = 0;
         // Release the offload slot immediately on `releaseState -> request.reset()` so the next
@@ -310,7 +368,7 @@ pub const State = struct {
     }
 
     pub fn specRollsBack(self: *const State) bool {
-        return if (self.model) |m| types.callCore("modelMtpEnabled", .{m}) else false;
+        return if (self.model) |m| types.callCore("modelMtpEnabled", .{m}) or types.callCore("modelDflash2Enabled", .{m}) else false;
     }
 };
 

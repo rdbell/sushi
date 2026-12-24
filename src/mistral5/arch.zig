@@ -119,7 +119,7 @@ pub fn kvBytesPerToken(config: *const Config) ?u64 {
 
 pub fn drafterOn(config: *const Config) bool {
     const c = OwnConfig.ofPtr(config) orelse return false;
-    return config.stream_mtp_head and c.mtp != null;
+    return config.stream_mtp_head and (c.mtp != null or fwd_call.dflash2Dir() != null);
 }
 
 pub fn tpSlicePlan(self: *const Config, rank: u32, size: u32) !?@import("../tp/slice_plan.zig").SlicePlan {

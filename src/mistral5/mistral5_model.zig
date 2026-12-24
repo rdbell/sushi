@@ -7,6 +7,7 @@ const types = @import("mistral5_types.zig");
 const config = @import("mistral5_config.zig");
 const schema = @import("mistral5_weights.zig");
 const mtp = @import("mistral5_mtp.zig");
+const dflash2_mod = @import("mistral5_dflash2.zig");
 const fwd = @import("mistral5_forward.zig");
 const stream_mod = @import("mistral5_stream.zig");
 const offload = @import("mistral5_offload.zig");
@@ -758,6 +759,7 @@ pub const Model = struct {
     weights: schema.ModelWeights,
     stream: ?*stream_mod.StreamEngine = null,
     kv_offload: ?*offload.Runtime = null,
+    dflash2: ?*dflash2_mod.Runtime = null,
     s: api.Stream,
     mtp_enabled: bool,
     plain_keep_hidden: bool = true,
@@ -945,6 +947,19 @@ pub const Model = struct {
         } else if (@import("build_options").test_seams and fail_warmup_for_test) {
             return error.TestWarmupFailed;
         }
+        const df2: ?*dflash2_mod.Runtime = if (!shard.isFollower() and cfg.stream_mtp_head) blk: {
+            const df_dir = dflash2_mod.configuredDir() orelse break :blk null;
+            break :blk try dflash2_mod.Runtime.loadFromDir(
+                a,
+                std.Io.Threaded.global_single_threaded.io(),
+                df_dir,
+                s,
+                c_full.n_blocks,
+                c_full.dim,
+                c_full.vocab_size,
+            );
+        } else null;
+        errdefer if (df2) |df| df.deinit();
         // The shallow copy shares the caller's map until handoff. No fallible work may follow.
         var storage = w.*;
         for (vision_keys.items) |k| {
@@ -961,6 +976,7 @@ pub const Model = struct {
             .weights = bound,
             .stream = expert_stream,
             .kv_offload = kv_off,
+            .dflash2 = df2,
             .s = s,
             .greedy_head = if (std.c.getenv("SUSHI_M5_GREEDY_HEAD")) |v| @import("../io_util.zig").diagEnvValueOn(v) else true,
             .mtp_enabled = c.mtp != null,
@@ -979,6 +995,7 @@ pub const Model = struct {
 
     pub fn deinit(self: *Model) void {
         self.own.deinit();
+        if (self.dflash2) |df| df.deinit();
         if (self.kv_offload) |rt| rt.destroy();
         if (self.stream) |st| st.deinit();
         self.tp_sign_fix.deinit();
@@ -1232,12 +1249,15 @@ pub const Model = struct {
             if (r.mtp_enabled) v.emb_seq = try api.retain(emb);
             v.hidden_seq = try api.retain(h);
             v.recorded = true;
-        } else if (r.mtp_enabled) {
-            if (n == 1 and !(self.plain_keep_hidden and r.plain_keep_hidden)) {
-                return discardHandover(r);
+        } else {
+            if (self.dflash2) |df| try df.ingestPendingTaps(&r.dflash2);
+            if (r.mtp_enabled) {
+                if (n == 1 and !(self.plain_keep_hidden and r.plain_keep_hidden)) {
+                    return discardHandover(r);
+                }
+                const skip = n -| (prime_tail_max -| rest);
+                try self.primeAt(r, r.cache.pos, emb, h, n, skip, predict);
             }
-            const skip = n -| (prime_tail_max -| rest);
-            try self.primeAt(r, r.cache.pos, emb, h, n, skip, predict);
         }
     }
 
@@ -1337,6 +1357,19 @@ pub const Model = struct {
     fn finishRecorded(self: *Model, r: *Request, accepted: usize, comptime predict: anytype) !void {
         const v = &r.verify.?;
         const pos = try v.commitPos(accepted);
+        if (self.dflash2 != null and v.dflash2_n_targets > 0) {
+            r.dflash2.clearPending();
+            errdefer r.dflash2.clearPending();
+            const keep_rows = accepted + 1;
+            for (0..v.dflash2_n_targets) |ti| {
+                const full_tap = v.dflash2_taps_seq[ti];
+                if (full_tap.ctx == null) return error.TensorShape;
+                const sliced = try rows(full_tap, 0, keep_rows);
+                defer api.free(sliced);
+                r.dflash2.pending_taps[ti] = try api.copyOwned(sliced);
+                r.dflash2.n_targets = @intCast(ti + 1);
+            }
+        }
         try self.primeAt(r, v.mark_pos, v.emb_seq, v.hidden_seq, accepted + 1, 0, predict);
         // Once a prefix has been replayed in place, abort cannot undo it.
         errdefer r.reset();

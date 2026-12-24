@@ -728,11 +728,34 @@ fn runTwoMicrobatch(m: *model.Model, r: *model.Request, embeddings: Arr, total_r
     return api.concat(&.{ out_a, out_b }, 0);
 }
 
+fn captureDflash2Tap(
+    m: *const model.Model,
+    r: *model.Request,
+    streams: Arr,
+    pending: *?wide.PendingWrite,
+    tap_idx: usize,
+    n_targets: u8,
+) !void {
+    try flushPendingStreams(streams, pending, m.config.wide_res.max_forget);
+    const final: wide.Read = .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps };
+    const tap = try wide.wideResidualReadout(streams, final);
+    errdefer api.free(tap);
+    if (r.verify) |*v| {
+        api.free(v.dflash2_taps_seq[tap_idx]);
+        v.dflash2_taps_seq[tap_idx] = tap;
+        v.dflash2_n_targets = n_targets;
+    } else {
+        api.free(r.dflash2.pending_taps[tap_idx]);
+        r.dflash2.pending_taps[tap_idx] = tap;
+        r.dflash2.n_targets = n_targets;
+    }
+}
+
 fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: Arr, sink: anytype) !Arr {
     const total_rows: usize = @intCast(api.getShape(embeddings)[0]);
     const is_single_req = groups == null or groups.?.len == 1;
     if (@TypeOf(sink) == @TypeOf(null) and is_single_req and r.offload_rt == null and r.verify == null and
-        tp.on() and m.shard.isActive() and total_rows >= 256)
+        m.dflash2 == null and tp.on() and m.shard.isActive() and total_rows >= 256)
     {
         return runTwoMicrobatch(m, r, embeddings, total_rows);
     }
@@ -746,13 +769,20 @@ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: A
     defer if (pending) |*p| p.deinit();
     var gdp_idx: usize = 0;
     var dsa_idx: usize = 0;
-    for (m.config.layerSlice(), m.weights.blocks) |spec, *weights| {
+    for (m.config.layerSlice(), m.weights.blocks, 0..) |spec, *weights, block_idx| {
         var o: Ops = .{ .s = m.s };
         defer o.deinit();
         const cursor = if (spec.mixer == .gdp) &gdp_idx else &dsa_idx;
         var b: Block = .{ .o = &o, .r = r, .batch = groups, .c = &m.config, .stream = m.stream, .shard = m.shard, .sign_fix = m.tp_sign_fix, .streams = streams, .w = weights, .slot = cursor.*, .pending = &pending };
         try block(&b, spec.ffn, sink);
         cursor.* += 1;
+        if (groups == null) {
+            if (m.dflash2) |df| {
+                if (df.config.targetTapIndex(block_idx)) |ti| {
+                    try captureDflash2Tap(m, r, streams, &pending, ti, df.config.n_target_layers);
+                }
+            }
+        }
     }
     const final: wide.Read = .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps };
     const out = try readoutStreams(streams, &pending, final, m.config.wide_res.max_forget);
