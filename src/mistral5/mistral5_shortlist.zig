@@ -246,7 +246,7 @@ pub fn warmDflash2Pipelines(
         defer api.free(id1);
         try api.evalAll(&.{id1});
     }
-    const caps = if (d <= 5632) [_]c_int{ 2, 5, 15 } else [_]c_int{ 2, 5 };
+    const caps: []const c_int = if (d <= 5632) &.{ 2, 5, 15 } else &.{ 2, 5 };
     for (caps) |n| {
         const x = try api.zeros(&.{ n, d }, .bfloat16);
         defer api.free(x);
