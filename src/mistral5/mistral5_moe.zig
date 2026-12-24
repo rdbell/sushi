@@ -1582,24 +1582,24 @@ test "mistral5 SafeHighK env parsing, preset selection, and budget packing" {
         try std.testing.expectEqualSlices(u8, &SafeHighKConfig.flash_budgets, &cfg.effectiveBudgets(true));
         try std.testing.expect(!cfg.shouldApply(1, 10, 512));
         try std.testing.expect(cfg.shouldApply(2, 10, 512));
-        try std.testing.expect(cfg.shouldApply(12, 10, 512));
-        try std.testing.expect(!cfg.shouldApply(13, 10, 512));
+        try std.testing.expect(cfg.shouldApply(16, 10, 512));
+        try std.testing.expect(!cfg.shouldApply(17, 10, 512));
     }
 
     // Explicit Nano and Flash presets.
     const nano = SafeHighKConfig.parse("nano");
     try std.testing.expectEqual(SafeHighKConfig.Mode.nano, nano.mode);
-    try std.testing.expectEqualSlices(u8, &.{ 10, 4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2 }, &nano.effectiveBudgets(true));
+    try std.testing.expectEqualSlices(u8, &.{ 10, 4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 }, &nano.effectiveBudgets(true));
     const flash = SafeHighKConfig.parse("FLASH");
     try std.testing.expectEqual(SafeHighKConfig.Mode.flash, flash.mode);
-    try std.testing.expectEqualSlices(u8, &.{ 10, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1 }, &flash.effectiveBudgets(false));
+    try std.testing.expectEqualSlices(u8, &.{ 10, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 }, &flash.effectiveBudgets(false));
 
     // Custom schedules repeat the trailing entry and clamp to max_top_k.
     const custom = SafeHighKConfig.parse(" 10, 4, 3, 2 ");
     try std.testing.expectEqual(SafeHighKConfig.Mode.custom, custom.mode);
     try std.testing.expectEqualSlices(u8, &SafeHighKConfig.nano_budgets, &custom.effectiveBudgets(true));
     const custom_zero = SafeHighKConfig.parse("10, 20, 0");
-    try std.testing.expectEqualSlices(u8, &.{ 10, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, &custom_zero.effectiveBudgets(false));
+    try std.testing.expectEqualSlices(u8, &.{ 10, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, &custom_zero.effectiveBudgets(false));
 
     // Dimension-based preset detection (dim <= 4096 => Nano, dim > 4096 => Flash).
     try std.testing.expect(!inferIsFlash(.{ .model_dim = 3072, .bias_on_score = false }, 0));
@@ -1619,7 +1619,7 @@ test "mistral5 SafeHighK env parsing, preset selection, and budget packing" {
     }) |tc| {
         const want = tc.cfg.effectiveBudgets(tc.is_flash);
         const pk = tc.cfg.packBudgets(tc.is_flash);
-        const pku = [3]u32{ @bitCast(pk[0]), @bitCast(pk[1]), @bitCast(pk[2]) };
+        const pku = [4]u32{ @bitCast(pk[0]), @bitCast(pk[1]), @bitCast(pk[2]), @bitCast(pk[3]) };
         for (1..safehighk_max_rows) |m| {
             const idx = m - 1;
             const shift: u5 = @intCast((idx & 3) * 8);
@@ -1731,9 +1731,9 @@ test "mistral5 SafeHighK CPU randomized stress across Nano, Flash, zero-budget, 
 
     for (configs) |tc| {
         const budgets = tc.cfg.effectiveBudgets(tc.is_flash);
-        for ([_]usize{ 1, 2, 4, 8, 12, 13 }) |t| {
-            var ids_in: [13 * top_k]u32 = undefined;
-            var wts_in: [13 * top_k]f32 = undefined;
+        for ([_]usize{ 1, 2, 4, 8, 12, 16, 17 }) |t| {
+            var ids_in: [17 * top_k]u32 = undefined;
+            var wts_in: [17 * top_k]f32 = undefined;
             for (0..t) |m| {
                 var picked: [n_exp]bool = @splat(false);
                 var w_sum: f32 = 0.0;
@@ -1750,12 +1750,12 @@ test "mistral5 SafeHighK CPU randomized stress across Nano, Flash, zero-budget, 
             }
 
             const n = t * top_k;
-            var ids_out: [13 * top_k]u32 = undefined;
-            var wts_out: [13 * top_k]f32 = undefined;
+            var ids_out: [17 * top_k]u32 = undefined;
+            var wts_out: [17 * top_k]f32 = undefined;
             safeHighKCpu(tc.cfg, tc.is_flash, t, top_k, n_exp, 0, 0, ids_in[0..n], wts_in[0..n], ids_out[0..n], wts_out[0..n]);
 
-            // T == 1 and T == 13 are completely untouched.
-            if (t == 1 or t == 13) {
+            // T == 1 and T == 17 are completely untouched.
+            if (t == 1 or t == 17) {
                 try std.testing.expectEqualSlices(u32, ids_in[0..n], ids_out[0..n]);
                 try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(wts_in[0..n]), std.mem.sliceAsBytes(wts_out[0..n]));
                 continue;
@@ -1793,10 +1793,10 @@ test "mistral5 SafeHighK CPU randomized stress across Nano, Flash, zero-budget, 
             }
 
             // TP2 expert-ID sharding ([0..256) and [256..512)) must partition the global SafeHighK result bit-for-bit.
-            var r0_ids: [13 * top_k]u32 = undefined;
-            var r0_wts: [13 * top_k]f32 = undefined;
-            var r1_ids: [13 * top_k]u32 = undefined;
-            var r1_wts: [13 * top_k]f32 = undefined;
+            var r0_ids: [17 * top_k]u32 = undefined;
+            var r0_wts: [17 * top_k]f32 = undefined;
+            var r1_ids: [17 * top_k]u32 = undefined;
+            var r1_wts: [17 * top_k]f32 = undefined;
             safeHighKCpu(tc.cfg, tc.is_flash, t, top_k, n_exp, 0, 256, ids_in[0..n], wts_in[0..n], r0_ids[0..n], r0_wts[0..n]);
             safeHighKCpu(tc.cfg, tc.is_flash, t, top_k, n_exp, 256, 512, ids_in[0..n], wts_in[0..n], r1_ids[0..n], r1_wts[0..n]);
             for (0..n) |i| {
