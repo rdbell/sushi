@@ -1937,6 +1937,15 @@ pub const gdp = struct {
         };
     }
 
+    pub const step1_params = [_]custom.ParamSpec{
+        .{ .name = "HEADS", .kind = .fc_int },
+        .{ .name = "COLD", .kind = .fc_bool },
+        .{ .name = "BOUNDED", .kind = .fc_bool },
+        .{ .name = "LOWER", .kind = .fc_int },
+        .{ .name = "BEFORE", .kind = .fc_bool },
+        .{ .name = "EPS", .kind = .fc_int },
+    };
+
     const serial_specs = [_]custom.KernelSpec{
         .{
             .name = "sushi_mistral5_gdp_conv",
@@ -1960,85 +1969,244 @@ pub const gdp = struct {
             .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "BEFORE", .kind = .fc_bool }, .{ .name = "EPS", .kind = .fc_int }, .{ .name = "PACKED", .kind = .fc_bool } },
         },
         // One group owns a complete head for the gate's 32-lane float2 reduction.
+        // MULTI=false is the 3 KiB single-token decode path; MULTI=true fuses conv+recurrence+gate
+        // for 2..=12 rows in 8-token threadgroup tiles (24.1 KiB) with register-resident state.
         .{
             .name = "sushi_m5_gdp_step1",
             .inputs = &.{ input("packed_in", .bfloat16), input("filter", .bfloat16), input("hist", .float32), input("alog", .float32), input("bias", .float32), input("weight", .bfloat16) },
             .outputs = &.{ output("state", .float32), output("out", .bfloat16), output("next_hist", .float32) },
-            .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool }, .{ .name = "BOUNDED", .kind = .fc_bool }, .{ .name = "LOWER", .kind = .fc_int }, .{ .name = "BEFORE", .kind = .fc_bool }, .{ .name = "EPS", .kind = .fc_int } },
+            .params = &step1_params ++ &[_]custom.ParamSpec{.{ .name = "MULTI", .kind = .ct_bool }},
             .source =
             \\const uint tid = thread_position_in_threadgroup.x;
-            \\const uint lane = tid%32, sg = tid/32;
+            \\const uint lane = tid % 32u, sg = tid / 32u;
             \\const uint head = threadgroup_position_in_grid.x;
-            \\threadgroup float2 values[32];
-            \\const uint H = uint(HEADS), stride = H*176;
-            \\threadgroup float4 vec[176];
+            \\const uint H = uint(HEADS), stride = H * 176u;
             \\device float4* state4 = reinterpret_cast<device float4*>(state);
-            \\float4 s0_pre = float4(0.f), s1_pre = float4(0.f);
-            \\if (!COLD) {
-            \\  const uint i0 = head*64 + 2*sg;
-            \\  s0_pre = state4[i0*32+lane];
-            \\  s1_pre = state4[(i0+1)*32+lane];
-            \\}
-            \\if (tid < 176) {
-            \\  uint c = tid<32 ? head*32+tid : tid<128 ? H*32+head*96+tid-32 : H*128+head*48+tid-128;
-            \\  device float4* window = reinterpret_cast<device float4*>(next_hist);
-            \\  float4 a = COLD ? float4(0) : window[c];
-            \\  float4 b = COLD ? float4(0) : window[c+stride];
-            \\  float4 d = COLD ? float4(0) : window[c+2*stride];
-            \\  float4 x = float4(reinterpret_cast<const device bfloat4*>(packed_in)[c]);
-            \\  window[c]=b; window[c+stride]=d; window[c+2*stride]=x;
-            \\  const device uint4* fptr = reinterpret_cast<const device uint4*>(filter) + 2*c;
-            \\  const uint4 f0 = fptr[0];
-            \\  const uint4 f1 = fptr[1];
-            \\  const float4 t0 = float4(as_type<bfloat4>(f0.xy));
-            \\  const float4 t1 = float4(as_type<bfloat4>(f0.zw));
-            \\  const float4 t2 = float4(as_type<bfloat4>(f1.xy));
-            \\  const float4 t3 = float4(as_type<bfloat4>(f1.zw));
-            \\  const float4 w0 = float4(t0.x, t1.x, t2.x, t3.x);
-            \\  const float4 w1 = float4(t0.y, t1.y, t2.y, t3.y);
-            \\  const float4 w2 = float4(t0.z, t1.z, t2.z, t3.z);
-            \\  const float4 w3 = float4(t0.w, t1.w, t2.w, t3.w);
-            \\  float4 y = fma(x,w3,fma(d,w2,fma(b,w1,a*w0)));
-            \\  y *= 1.f/(1.f+metal::precise::exp(-y));
-            \\  if (tid<128) y *= (tid<32 ? 0.08838834764831845f : 1.f)*metal::precise::rsqrt(simd_sum(dot(y,y))+1.e-6f);
-            \\  vec[tid]=y;
-            \\}
-            \\float x = float(packed_in[768*H+head])+bias[head];
-            \\float g = -metal::precise::exp(alog[head])*(x>20.f ? x : metal::precise::log(1.f+metal::precise::exp(x)));
-            \\if (BOUNDED) g = max(g,as_type<float>(LOWER));
-            \\const float dec = metal::precise::exp(g);
-            \\float beta0 = 1.f/(1.f+metal::precise::exp(-float(packed_in[769*H+3*head+0])));
-            \\float beta1 = 1.f/(1.f+metal::precise::exp(-float(packed_in[769*H+3*head+1])));
-            \\float beta2 = 1.f/(1.f+metal::precise::exp(-float(packed_in[769*H+3*head+2])));
-            \\threadgroup_barrier(mem_flags::mem_threadgroup);
-            \\const float4 qv = vec[lane];
-            \\const float4 k0 = vec[32+lane];
-            \\const float4 k1 = vec[64+lane];
-            \\const float4 k2 = vec[96+lane];
-            \\const uint sg_stride = threads_per_threadgroup.x/32;
-            \\for (uint idx=sg; idx<32; idx+=sg_stride) {
-            \\  const uint row0 = 2*idx, i0 = head*64+row0, i1 = i0+1;
-            \\  float4 s0 = (idx == sg) ? s0_pre : (COLD ? float4(0.f) : state4[i0*32+lane]);
-            \\  float4 s1 = (idx == sg) ? s1_pre : (COLD ? float4(0.f) : state4[i1*32+lane]);
-            \\  s0 *= dec;
-            \\  s1 *= dec;
-            \\  const float4 v0 = vec[128+row0/4];
-            \\  const float4 v1 = vec[144+row0/4];
-            \\  const float4 v2 = vec[160+row0/4];
-            \\  const uint c0 = row0%4, c1 = c0+1;
+            \\if constexpr (!MULTI) {
+            \\  threadgroup float2 values[32];
+            \\  threadgroup float4 vec[176];
+            \\  float4 s0_pre = float4(0.f), s1_pre = float4(0.f);
+            \\  if (!COLD) {
+            \\    const uint i0 = head*64 + 2*sg;
+            \\    s0_pre = state4[i0*32+lane];
+            \\    s1_pre = state4[(i0+1)*32+lane];
+            \\  }
+            \\  if (tid < 176) {
+            \\    uint c = tid<32 ? head*32+tid : tid<128 ? H*32+head*96+tid-32 : H*128+head*48+tid-128;
+            \\    device float4* window = reinterpret_cast<device float4*>(next_hist);
+            \\    float4 a = COLD ? float4(0) : window[c];
+            \\    float4 b = COLD ? float4(0) : window[c+stride];
+            \\    float4 d = COLD ? float4(0) : window[c+2*stride];
+            \\    float4 x = float4(reinterpret_cast<const device bfloat4*>(packed_in)[c]);
+            \\    window[c]=b; window[c+stride]=d; window[c+2*stride]=x;
+            \\    const device uint4* fptr = reinterpret_cast<const device uint4*>(filter) + 2*c;
+            \\    const uint4 f0 = fptr[0];
+            \\    const uint4 f1 = fptr[1];
+            \\    const float4 t0 = float4(as_type<bfloat4>(f0.xy));
+            \\    const float4 t1 = float4(as_type<bfloat4>(f0.zw));
+            \\    const float4 t2 = float4(as_type<bfloat4>(f1.xy));
+            \\    const float4 t3 = float4(as_type<bfloat4>(f1.zw));
+            \\    const float4 w0 = float4(t0.x, t1.x, t2.x, t3.x);
+            \\    const float4 w1 = float4(t0.y, t1.y, t2.y, t3.y);
+            \\    const float4 w2 = float4(t0.z, t1.z, t2.z, t3.z);
+            \\    const float4 w3 = float4(t0.w, t1.w, t2.w, t3.w);
+            \\    float4 y = fma(x,w3,fma(d,w2,fma(b,w1,a*w0)));
+            \\    y *= 1.f/(1.f+metal::precise::exp(-y));
+            \\    if (tid<128) y *= (tid<32 ? 0.08838834764831845f : 1.f)*metal::precise::rsqrt(simd_sum(dot(y,y))+1.e-6f);
+            \\    vec[tid]=y;
+            \\  }
+            \\  float x = float(packed_in[768*H+head])+bias[head];
+            \\  float g = -metal::precise::exp(alog[head])*(x>20.f ? x : metal::precise::log(1.f+metal::precise::exp(x)));
+            \\  if (BOUNDED) g = max(g,as_type<float>(LOWER));
+            \\  const float dec = metal::precise::exp(g);
+            \\  float beta0 = 1.f/(1.f+metal::precise::exp(-float(packed_in[769*H+3*head+0])));
+            \\  float beta1 = 1.f/(1.f+metal::precise::exp(-float(packed_in[769*H+3*head+1])));
+            \\  float beta2 = 1.f/(1.f+metal::precise::exp(-float(packed_in[769*H+3*head+2])));
+            \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\  const float4 qv = vec[lane];
+            \\  const float4 k0 = vec[32+lane];
+            \\  const float4 k1 = vec[64+lane];
+            \\  const float4 k2 = vec[96+lane];
+            \\  const uint sg_stride = threads_per_threadgroup.x/32;
+            \\  for (uint idx=sg; idx<32; idx+=sg_stride) {
+            \\    const uint row0 = 2*idx, i0 = head*64+row0, i1 = i0+1;
+            \\    float4 s0 = (idx == sg) ? s0_pre : (COLD ? float4(0.f) : state4[i0*32+lane]);
+            \\    float4 s1 = (idx == sg) ? s1_pre : (COLD ? float4(0.f) : state4[i1*32+lane]);
+            \\    s0 *= dec;
+            \\    s1 *= dec;
+            \\    const float4 v0 = vec[128+row0/4];
+            \\    const float4 v1 = vec[144+row0/4];
+            \\    const float4 v2 = vec[160+row0/4];
+            \\    const uint c0 = row0%4, c1 = c0+1;
             ++ "\n" ++ step1Householder() ++
-                \\  state4[i0*32+lane] = s0;
-                \\  state4[i1*32+lane] = s1;
-                \\  const float2 pair = float2(simd_sum(dot(s0,qv)), simd_sum(dot(s1,qv)));
-                \\  if (!lane) values[idx] = pair;
+                \\    state4[i0*32+lane] = s0;
+                \\    state4[i1*32+lane] = s1;
+                \\    const float2 pair = float2(simd_sum(dot(s0,qv)), simd_sum(dot(s1,qv)));
+                \\    if (!lane) values[idx] = pair;
+                \\  }
+                \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+                \\  if (sg == 0) {
+                \\    const uint c = head*32+lane, i = c;
+                \\    const uint off = 352*H+c;
+                \\    const device bfloat16_t* wo_gate = packed_in;
+                \\    float2 y = values[lane];
+            ++ "\n" ++ gate_body ++ "\n" ++
+                \\  }
+                \\} else {
+                \\  const uint sg_stride = threads_per_threadgroup.x >> 5u;
+                \\  const uint T = uint(packed_in_shape[0]);
+                \\  const uint p_stride = H * 193u;
+                \\  const device bfloat4* p4 = reinterpret_cast<const device bfloat4*>(packed_in);
+                \\  device float4* window = reinterpret_cast<device float4*>(next_hist);
+                \\  threadgroup float4 vec[8][176];
+                \\  threadgroup float2 values[8][32];
+                \\  threadgroup float4 dec_beta[8];
+                \\  float4 s0_reg = float4(0.f), s1_reg = float4(0.f);
+                \\  if (sg_stride == 32u && !COLD) {
+                \\    const uint i0 = head * 64u + 2u * sg;
+                \\    s0_reg = state4[size_t(i0) * 32u + lane];
+                \\    s1_reg = state4[size_t(i0 + 1u) * 32u + lane];
+                \\  }
+                \\  const float rate = -metal::precise::exp(alog[head]);
+                \\  const float dt_bias = bias[head];
+                \\  for (uint t0 = 0u; t0 < T; t0 += 8u) {
+                \\    const uint tb = min(8u, T - t0);
+                \\    for (uint g_idx = sg; g_idx < tb * 6u; g_idx += sg_stride) {
+                \\      const uint dt = g_idx / 6u;
+                \\      const uint c_sg = g_idx - dt * 6u;
+                \\      const uint c_tid = c_sg * 32u + lane;
+                \\      if (c_tid < 176u) {
+                \\        const uint t = t0 + dt;
+                \\        const uint c = c_tid < 32u ? head * 32u + c_tid
+                \\                     : c_tid < 128u ? H * 32u + head * 96u + (c_tid - 32u)
+                \\                     : H * 128u + head * 48u + (c_tid - 128u);
+                \\        const float4 p0 = t < 3u ? (COLD ? float4(0.f) : window[size_t(t) * stride + c]) : float4(p4[size_t(t - 3u) * p_stride + c]);
+                \\        const float4 p1 = t < 2u ? (COLD ? float4(0.f) : window[size_t(t + 1u) * stride + c]) : float4(p4[size_t(t - 2u) * p_stride + c]);
+                \\        const float4 p2 = t < 1u ? (COLD ? float4(0.f) : window[size_t(t + 2u) * stride + c]) : float4(p4[size_t(t - 1u) * p_stride + c]);
+                \\        const float4 x = float4(p4[size_t(t) * p_stride + c]);
+                \\        float4 ft0, ft1, ft2, ft3;
+                \\        if ((reinterpret_cast<size_t>(filter) & 15u) == 0u) {
+                \\          const device uint4* fptr = reinterpret_cast<const device uint4*>(filter) + 2u * c;
+                \\          const uint4 f0 = fptr[0];
+                \\          const uint4 f1 = fptr[1];
+                \\          ft0 = float4(as_type<bfloat4>(f0.xy));
+                \\          ft1 = float4(as_type<bfloat4>(f0.zw));
+                \\          ft2 = float4(as_type<bfloat4>(f1.xy));
+                \\          ft3 = float4(as_type<bfloat4>(f1.zw));
+                \\        } else {
+                \\          const device bfloat4* fbf = reinterpret_cast<const device bfloat4*>(filter) + 4u * c;
+                \\          ft0 = float4(fbf[0]);
+                \\          ft1 = float4(fbf[1]);
+                \\          ft2 = float4(fbf[2]);
+                \\          ft3 = float4(fbf[3]);
+                \\        }
+                \\        const float4 w0 = float4(ft0.x, ft1.x, ft2.x, ft3.x);
+                \\        const float4 w1 = float4(ft0.y, ft1.y, ft2.y, ft3.y);
+                \\        const float4 w2 = float4(ft0.z, ft1.z, ft2.z, ft3.z);
+                \\        const float4 w3 = float4(ft0.w, ft1.w, ft2.w, ft3.w);
+                \\        float4 y = fma(x, w3, fma(p2, w2, fma(p1, w1, p0 * w0)));
+                \\        y *= 1.f / (1.f + metal::precise::exp(-y));
+                \\        if (c_sg < 4u)
+                \\          y *= (c_sg == 0u ? 0.08838834764831845f : 1.f) * metal::precise::rsqrt(simd_sum(dot(y, y)) + 1.e-6f);
+                \\        vec[dt][c_tid] = y;
+                \\      }
+                \\    }
+                \\    if (sg == sg_stride - 1u && lane < tb) {
+                \\      const uint t = t0 + lane;
+                \\      const size_t p_row = size_t(t) * size_t(H) * 772u;
+                \\      const float x_d = float(packed_in[p_row + size_t(H) * 768u + head]) + dt_bias;
+                \\      float g = rate * (x_d > 20.f ? x_d : metal::precise::log(1.f + metal::precise::exp(x_d)));
+                \\      if (BOUNDED) g = max(g, as_type<float>(LOWER));
+                \\      const size_t b_base = p_row + size_t(H) * 769u + size_t(head) * 3u;
+                \\      dec_beta[lane] = float4(
+                \\        metal::precise::exp(g),
+                \\        1.f / (1.f + metal::precise::exp(-float(packed_in[b_base + 0u]))),
+                \\        1.f / (1.f + metal::precise::exp(-float(packed_in[b_base + 1u]))),
+                \\        1.f / (1.f + metal::precise::exp(-float(packed_in[b_base + 2u]))));
+                \\    }
+                \\    if (t0 == 0u) threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+                \\    else threadgroup_barrier(mem_flags::mem_threadgroup);
+                \\    if (sg_stride == 32u) {
+                \\      const uint row0 = 2u * sg;
+                \\      const uint v_slot = row0 >> 2u;
+                \\      const uint c0 = row0 & 3u, c1 = c0 + 1u;
+                \\      for (uint dt = 0u; dt < tb; ++dt) {
+                \\        const float4 db = dec_beta[dt];
+                \\        s0_reg *= db.x;
+                \\        s1_reg *= db.x;
+                \\        #pragma clang loop unroll(full)
+                \\        for (uint h = 0u; h < 3u; ++h) {
+                \\          const float4 key = vec[dt][32u + 32u * h + lane];
+                \\          const float4 vv = vec[dt][128u + 16u * h + v_slot];
+                \\          const float bh = h == 0u ? db.y : (h == 1u ? db.z : db.w);
+                \\          const float d0 = (vv[c0] - simd_sum(dot(s0_reg, key))) * bh;
+                \\          const float d1 = (vv[c1] - simd_sum(dot(s1_reg, key))) * bh;
+                \\          s0_reg = fma(key, float4(d0), s0_reg);
+                \\          s1_reg = fma(key, float4(d1), s1_reg);
+                \\        }
+                \\        const float4 qv = vec[dt][lane];
+                \\        const float2 pair = float2(simd_sum(dot(s0_reg, qv)), simd_sum(dot(s1_reg, qv)));
+                \\        if (!lane) values[dt][sg] = pair;
+                \\      }
+                \\    } else {
+                \\      for (uint idx = sg; idx < 32u; idx += sg_stride) {
+                \\        const uint row0 = 2u * idx, i0 = head * 64u + row0, i1 = i0 + 1u;
+                \\        float4 s0 = (t0 == 0u && COLD) ? float4(0.f) : state4[size_t(i0) * 32u + lane];
+                \\        float4 s1 = (t0 == 0u && COLD) ? float4(0.f) : state4[size_t(i1) * 32u + lane];
+                \\        const uint v_slot = row0 >> 2u;
+                \\        const uint c0 = row0 & 3u, c1 = c0 + 1u;
+                \\        for (uint dt = 0u; dt < tb; ++dt) {
+                \\          const float4 db = dec_beta[dt];
+                \\          s0 *= db.x;
+                \\          s1 *= db.x;
+                \\          #pragma clang loop unroll(full)
+                \\          for (uint h = 0u; h < 3u; ++h) {
+                \\            const float4 key = vec[dt][32u + 32u * h + lane];
+                \\            const float4 vv = vec[dt][128u + 16u * h + v_slot];
+                \\            const float bh = h == 0u ? db.y : (h == 1u ? db.z : db.w);
+                \\            const float d0 = (vv[c0] - simd_sum(dot(s0, key))) * bh;
+                \\            const float d1 = (vv[c1] - simd_sum(dot(s1, key))) * bh;
+                \\            s0 = fma(key, float4(d0), s0);
+                \\            s1 = fma(key, float4(d1), s1);
+                \\          }
+                \\          const float4 qv = vec[dt][lane];
+                \\          const float2 pair = float2(simd_sum(dot(s0, qv)), simd_sum(dot(s1, qv)));
+                \\          if (!lane) values[dt][idx] = pair;
+                \\        }
+                \\        state4[size_t(i0) * 32u + lane] = s0;
+                \\        state4[size_t(i1) * 32u + lane] = s1;
+                \\      }
+                \\    }
+                \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+                \\    if (sg < tb) {
+                \\      const uint t = t0 + sg;
+                \\      const uint c = head * 32u + lane;
+                \\      const size_t i = size_t(t) * size_t(H) * 32u + c;
+                \\      const size_t off = (size_t(t) * 386u + 352u) * size_t(H) + c;
+                \\      const device bfloat16_t* wo_gate = packed_in;
+                \\      float2 y = values[sg][lane];
+            ++ "\n" ++ gate_body ++ "\n" ++
+                \\    }
+                \\    if (t0 + 8u < T) threadgroup_barrier(mem_flags::mem_threadgroup);
+                \\  }
+                \\  if (sg_stride == 32u) {
+                \\    const uint i0 = head * 64u + 2u * sg;
+                \\    state4[size_t(i0) * 32u + lane] = s0_reg;
+                \\    state4[size_t(i0 + 1u) * 32u + lane] = s1_reg;
+                \\  }
+                \\  if (tid < 176u) {
+                \\    const uint c = tid < 32u ? head * 32u + tid
+                \\                 : tid < 128u ? H * 32u + head * 96u + (tid - 32u)
+                \\                 : H * 128u + head * 48u + (tid - 128u);
+                \\    const float4 h0 = T < 3u ? (COLD ? float4(0.f) : window[size_t(T) * stride + c]) : float4(p4[size_t(T - 3u) * p_stride + c]);
+                \\    const float4 h1 = T < 2u ? (COLD ? float4(0.f) : window[size_t(T + 1u) * stride + c]) : float4(p4[size_t(T - 2u) * p_stride + c]);
+                \\    const float4 h2 = float4(p4[size_t(T - 1u) * p_stride + c]);
+                \\    window[c] = h0;
+                \\    window[stride + c] = h1;
+                \\    window[2u * stride + c] = h2;
+                \\  }
                 \\}
-                \\threadgroup_barrier(mem_flags::mem_threadgroup);
-                \\if (sg == 0) {
-                \\  const uint c = head*32+lane, i = c;
-                \\  const uint off = 352*H+c;
-                \\  const device bfloat16_t* wo_gate = packed_in;
-                \\  float2 y = values[lane];
-            ++ "\n" ++ gate_body ++ "\n}",
+            ,
         },
     };
 
@@ -2358,7 +2526,7 @@ pub const gdp_trace = struct {
                 output("z", .float32),
                 output("gates", .bfloat16),
             },
-            .params = gdp.specs[3].params,
+            .params = &gdp.step1_params,
             .source =
             \\const uint tid = thread_position_in_threadgroup.x;
             \\const uint lane = tid & 31u, sg = tid >> 5u;

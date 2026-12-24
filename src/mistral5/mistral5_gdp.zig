@@ -12,6 +12,40 @@ pub const dk = types.gdp_dk;
 pub const dv = types.gdp_dv;
 pub const updates = types.gdp_updates;
 pub const l2_eps = types.gdp_l2_eps;
+pub const fused_verify_max_rows: c_int = 12;
+pub const fused_verify_env: [:0]const u8 = "SUSHI_M5_GDP_FUSED_VERIFY";
+
+var fused_verify_cache: std.atomic.Value(u8) = .init(0); // 0 = unset, 1 = off, 2 = on
+
+pub fn parseFusedVerifyEnv(raw: ?[]const u8) bool {
+    const v = raw orelse return false;
+    return v.len > 0 and v[0] != '0';
+}
+
+/// Opt-in multi-row (2..=12) fused GDP conv+recurrence+gate megakernel (default OFF).
+pub fn fusedVerifyEnabled() bool {
+    const cached = fused_verify_cache.load(.acquire);
+    if (cached != 0) return cached == 2;
+    const raw = std.c.getenv(fused_verify_env);
+    const on = parseFusedVerifyEnv(if (raw) |v| std.mem.span(v) else null);
+    fused_verify_cache.store(if (on) 2 else 1, .release);
+    return on;
+}
+
+pub fn setFusedVerifyForTest(enabled: ?bool) u8 {
+    const next: u8 = if (enabled) |on| (if (on) 2 else 1) else 0;
+    return fused_verify_cache.swap(next, .acq_rel);
+}
+
+pub fn restoreFusedVerifyForTest(prev: u8) void {
+    fused_verify_cache.store(prev, .release);
+}
+
+pub fn shouldFuse(fuse: bool, is_packed: bool, rows: c_int, fused_verify_on: bool, gdp_rep: u32) bool {
+    if (!fuse or !is_packed) return false;
+    if (rows == 1) return true;
+    return fused_verify_on and rows >= 2 and rows <= fused_verify_max_rows and gdp_rep <= 1;
+}
 
 pub const Geometry = types.GdpGeometry;
 
@@ -268,7 +302,8 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
     const n_heads = dims.n_heads;
     const ch = dims.ch;
     const out_dim = dims.out_dim;
-    const fused = fuse and is_packed and rows == 1;
+    const gdp_rep = rep_stage.repeatCount(.gdp);
+    const fused = shouldFuse(fuse, is_packed, rows, fusedVerifyEnabled(), gdp_rep);
     const prefill = @import("mistral5_gdp_prefill.zig");
     // Non-NAX: non-speculative short prefills and 2..15-row prefill tail chunks also use the
     // shared prefill step kernel (MTP verify dispatches via mistral5_gdp_trace.zig).
@@ -283,6 +318,7 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
         errdefer api.free(out);
         try step.addTemplate("BEFORE", .{ .boolean = opts.norm_before_gate });
         try step.addTemplate("EPS", .{ .int = @bitCast(opts.eps) });
+        try step.addTemplate("MULTI", .{ .boolean = rows > 1 });
         try step.addOutput(&.{ 3, ch }, .float32);
         // A smaller pipeline grant processes multiple row pairs per SIMD group.
         const k1 = try kernel(specs[3]);
@@ -315,7 +351,6 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
 
         try step.addTemplate("PACKED", .{ .boolean = is_packed });
         const step_k = if (shared_step) try kernel(prefill.specs[0]) else try kernel(specs[1]);
-        const gdp_rep = rep_stage.repeatCount(.gdp);
         if (gdp_rep > 1) {
             @branchHint(.unlikely);
             // Reuse the result allocation and read the original state on every pass.
@@ -688,6 +723,153 @@ test "mistral5_gdp non-NAX shared_step rows 2..15 matches specs[1] bit-for-bit (
             try std.testing.expectEqualSlices(u16, try api.data(u16, ref_out), try api.data(u16, got_out));
             try std.testing.expectEqualSlices(f32, try api.data(f32, ref_cache.hist), try api.data(f32, got_cache.hist));
             try std.testing.expectEqualSlices(f32, try api.data(f32, ref_cache.state), try api.data(f32, got_cache.state));
+        }
+    }
+}
+
+test "GDP fused verify env parsing, atomic cache, and dispatch gate contract" {
+    try std.testing.expect(!parseFusedVerifyEnv(null));
+    try std.testing.expect(!parseFusedVerifyEnv(""));
+    try std.testing.expect(!parseFusedVerifyEnv("0"));
+    try std.testing.expect(!parseFusedVerifyEnv("01"));
+    try std.testing.expect(parseFusedVerifyEnv("1"));
+    try std.testing.expect(parseFusedVerifyEnv("true"));
+
+    const prev = setFusedVerifyForTest(false);
+    defer restoreFusedVerifyForTest(prev);
+    try std.testing.expect(!fusedVerifyEnabled());
+    _ = setFusedVerifyForTest(true);
+    try std.testing.expect(fusedVerifyEnabled());
+
+    // rows == 1 always fuses on packed path regardless of SUSHI_M5_GDP_FUSED_VERIFY.
+    try std.testing.expect(shouldFuse(true, true, 1, false, 1));
+    try std.testing.expect(shouldFuse(true, true, 1, true, 4));
+    try std.testing.expect(!shouldFuse(false, true, 1, true, 1));
+    try std.testing.expect(!shouldFuse(true, false, 1, true, 1));
+
+    // rows in 2..=12 fuse iff opt-in flag is on, packed, fuse=true, and not repeating a probe.
+    for ([_]c_int{ 2, 3, 4, 7, 8, 9, 12 }) |rows| {
+        try std.testing.expect(!shouldFuse(true, true, rows, false, 1));
+        try std.testing.expect(shouldFuse(true, true, rows, true, 1));
+        try std.testing.expect(!shouldFuse(true, true, rows, true, 2));
+        try std.testing.expect(!shouldFuse(true, false, rows, true, 1));
+        try std.testing.expect(!shouldFuse(false, true, rows, true, 1));
+    }
+
+    // rows > 12 or <= 0 fall back cleanly to the split/prefill path.
+    for ([_]c_int{ 0, 13, 16, 64 }) |rows| {
+        try std.testing.expect(!shouldFuse(true, true, rows, true, 1));
+    }
+}
+
+test "GDP step1 multi-row spec contract and threadgroup memory budget" {
+    const spec = specs[3];
+    try std.testing.expectEqual(@as(usize, 6), specs.len);
+    try std.testing.expectEqualStrings("sushi_m5_gdp_step1", spec.name);
+    try std.testing.expectEqual(@as(usize, 6), spec.inputs.len);
+    try std.testing.expectEqual(@as(usize, 3), spec.outputs.len);
+    try std.testing.expectEqual(@as(usize, 7), spec.params.len);
+    try std.testing.expectEqualStrings("MULTI", spec.params[6].name);
+    try std.testing.expect(spec.params[6].kind == .ct_bool);
+    try std.testing.expect(std.mem.indexOf(u8, spec.source, "if constexpr (!MULTI)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec.source, "packed_in_shape[0]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec.source, "mem_flags::mem_device | mem_flags::mem_threadgroup") != null);
+
+    // Multi-row tile (8 tokens) TG storage: vec[8][176]*16 + values[8][32]*8 + dec_beta[8]*16 = 24,704 B < 32 KiB.
+    const multi_tg_bytes: usize = 8 * 176 * @sizeOf([4]f32) + 8 * 32 * @sizeOf([2]f32) + 8 * @sizeOf([4]f32);
+    try std.testing.expectEqual(@as(usize, 24_704), multi_tg_bytes);
+    try std.testing.expect(multi_tg_bytes <= 32 * 1024);
+}
+
+test "GDP multi-row direct sliding window matches sequential history update across T=2..12" {
+    for ([_]bool{ true, false }) |cold| {
+        for ([_]usize{ 2, 3, 4, 7, 8, 9, 12 }) |total| {
+            const init_h = [3]f32{ 11.0, 22.0, 33.0 };
+            var xs: [12]f32 = undefined;
+            for (&xs, 0..) |*x, t| x.* = @as(f32, @floatFromInt(100 + t));
+            const w = [4]f32{ 0.25, -0.5, 0.75, 1.0 };
+
+            // Sequential reference (rolling history).
+            var seq_h: [3]f32 = if (cold) .{ 0, 0, 0 } else init_h;
+            var seq_y: [12]f32 = undefined;
+            for (0..total) |t| seq_y[t] = convCpu(&seq_h, xs[t], w);
+
+            // Direct indexed window matching the MULTI=true MSL kernel.
+            for (0..total) |t| {
+                const p0: f32 = if (t < 3) (if (cold) 0.0 else init_h[t]) else xs[t - 3];
+                const p1: f32 = if (t < 2) (if (cold) 0.0 else init_h[t + 1]) else xs[t - 2];
+                const p2: f32 = if (t < 1) (if (cold) 0.0 else init_h[t + 2]) else xs[t - 1];
+                const raw = @mulAdd(f32, xs[t], w[3], @mulAdd(f32, p2, w[2], @mulAdd(f32, p1, w[1], p0 * w[0])));
+                try std.testing.expectApproxEqAbs(seq_y[t], silu(raw), 1e-6);
+            }
+            const direct_h = [3]f32{
+                if (total < 3) (if (cold) 0.0 else init_h[total]) else xs[total - 3],
+                if (total < 2) (if (cold) 0.0 else init_h[total + 1]) else xs[total - 2],
+                xs[total - 1],
+            };
+            try std.testing.expectEqualSlices(f32, &seq_h, &direct_h);
+        }
+    }
+}
+
+test "mistral5 gdp fused verify rows 2..12 matches split kernels bit-for-bit (cold and warm)" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const prev_fused = setFusedVerifyForTest(true);
+    defer restoreFusedVerifyForTest(prev_fused);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    inline for (.{ 24, 40 }) |nh| {
+        const g = comptime Geometry.init(nh);
+        const width = g.projected + g.gate_dim;
+        const opts = Options{ .norm_before_gate = nh == 40, .lower_bound = if (nh == 40) -20.0 else null };
+        const conv_buf = try std.testing.allocator.alloc(u16, g.channels * 4);
+        defer std.testing.allocator.free(conv_buf);
+        for (conv_buf, 0..) |*v, j| v.* = @intCast(0x3d00 + j * 37 % 480 + (j % 7 % 2) * 32768);
+        const conv = try api.newData(conv_buf.ptr, &.{ g.channels, 4 }, .bfloat16);
+        defer api.free(conv);
+        const norm = try api.newData(conv_buf.ptr, &.{g.output_dim}, .bfloat16);
+        defer api.free(norm);
+        const a_log_buf = try std.testing.allocator.alloc(f32, nh);
+        defer std.testing.allocator.free(a_log_buf);
+        const dt_bias_buf = try std.testing.allocator.alloc(f32, nh);
+        defer std.testing.allocator.free(dt_bias_buf);
+        for (0..nh) |h| {
+            a_log_buf[h] = -0.35 + 0.02 * @as(f32, @floatFromInt(h % 11));
+            dt_bias_buf[h] = -0.6 + 0.15 * @as(f32, @floatFromInt(h % 9));
+        }
+        const a_log = try api.newData(a_log_buf.ptr, &.{nh}, .float32);
+        defer api.free(a_log);
+        const dt_bias = try api.newData(dt_bias_buf.ptr, &.{nh}, .float32);
+        defer api.free(dt_bias);
+        const p = Params{ .conv = conv, .a_log = a_log, .dt_bias = dt_bias, .o_norm = norm };
+
+        const in_buf = try std.testing.allocator.alloc(u16, 2 * @as(usize, @intCast(fused_verify_max_rows)) * width);
+        defer std.testing.allocator.free(in_buf);
+        for (in_buf, 0..) |*v, j| v.* = @intCast(0x3c80 + (j * 53 + 19) % 512 + (j % 5 % 2) * 32768);
+
+        for ([_]c_int{ 2, 3, 4, 7, 8, 9, 12 }) |rows| {
+            var slots: [2]Cache = @splat(.{ .cold = true });
+            defer for (&slots) |*slot| slot.deinit();
+            for (&slots) |*slot| {
+                slot.state = try fresh(&.{ nh, dv, dk });
+                slot.hist = try fresh(&.{ 3, g.channels });
+            }
+            for (0..2) |pass| {
+                const off = pass * @as(usize, @intCast(fused_verify_max_rows)) * width;
+                const x = try api.newData(in_buf[off..].ptr, &.{ rows, width }, .bfloat16);
+                defer api.free(x);
+                const ref = try apply(&slots[0], true, x, x, x, x, x, x, p, opts, false);
+                defer api.free(ref);
+                const got = try applyPacked(&slots[1], x, p, opts);
+                defer api.free(got);
+                try std.testing.expectEqualSlices(u16, try api.data(u16, ref), try api.data(u16, got));
+                try std.testing.expectEqualSlices(f32, try api.data(f32, slots[0].hist), try api.data(f32, slots[1].hist));
+                try std.testing.expectEqualSlices(f32, try api.data(f32, slots[0].state), try api.data(f32, slots[1].state));
+            }
         }
     }
 }
