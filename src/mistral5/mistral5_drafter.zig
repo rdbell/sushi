@@ -134,7 +134,11 @@ pub const Hooks = struct {
         const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{ .kind = .mtp_verify, .active_slots = 1, .total_rows = v_rows, .verify_rows = v_rows });
         defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
         try r.beginVerify(ids);
-        errdefer r.abortVerify();
+        errdefer {
+            if (types.bayesianBinsEnabled()) types.bayesianCalibrator().abortVerifyLocked(@intFromPtr(r));
+            r.abortVerify();
+        }
+        if (types.bayesianBinsEnabled()) types.bayesianCalibrator().markVerifyLocked(@intFromPtr(r), ids);
         if (tp.canLeadLive()) try fwd_call.tpLeadVerify(m, r, ids);
         const logits = if (fwd_call.modelGreedyVerifyEligible(m, ctx, xfm.suppress_mask != null, ids.len))
             try fwd_call.modelForwardVerifyGreedy(m, r, ids, xfm.suppress_mask)
@@ -150,6 +154,7 @@ pub const Hooks = struct {
         const scope = api.enter(fwd_call.modelStream(m));
         defer scope.end();
         if (tp.canLeadLive()) fwd_call.tpLeadAbortVerify(m, r) catch {};
+        if (types.bayesianBinsEnabled()) types.bayesianCalibrator().abortVerifyLocked(@intFromPtr(r));
         r.abortVerify();
         ctx.cache.step = r.cache.pos;
     }
@@ -162,6 +167,7 @@ pub const Hooks = struct {
         defer scope.end();
         if (tp.canLeadLive()) try fwd_call.tpLeadFinishVerify(m, r, accepted);
         try fwd_call.modelFinishVerify(m, r, accepted);
+        if (types.bayesianBinsEnabled()) types.bayesianCalibrator().finishVerifyLocked(@intFromPtr(r), accepted);
         ctx.cache.step = r.cache.pos;
     }
 
@@ -187,6 +193,7 @@ pub fn beginGroupVerify(xfm: *Trunk, ctx: *Ctx, ids: []const u32) !void {
     defer scope.end();
     if (tp.canLeadLive()) try fwd_call.tpLeadBeginGroupVerify(m, r, ids);
     try r.beginVerify(ids);
+    if (types.bayesianBinsEnabled()) types.bayesianCalibrator().markVerifyLocked(@intFromPtr(r), ids);
 }
 
 pub const finishGroupVerify = Hooks.finish;

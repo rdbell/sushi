@@ -42,7 +42,12 @@ pub fn drafterDiag() @import("../drafter_rows.zig").Diag {
 pub fn soloCostPriorsForTp(hidden_size: usize, expert_resident: bool, has_g17: bool, tp_on: bool) ?@import("../drafter_rows.zig").CostPriors {
     if (!expert_resident) return null;
     if (has_g17) {
-        if (tp_on and hidden_size <= 4096) return .{ .plain_ms = 4.9, .step_ms = 0.45, .draft_ms = 0.8 };
+        if (tp_on) {
+            return if (hidden_size <= 4096)
+                .{ .plain_ms = 4.9, .step_ms = 0.45, .draft_ms = 0.8 }
+            else
+                .{ .plain_ms = 11.5, .step_ms = 1.25, .draft_ms = 1.0 };
+        }
         return if (hidden_size <= 4096)
             .{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 }
         else
@@ -135,6 +140,19 @@ fn shouldStop(cum_p: *f32, conf: f32, i: usize) bool {
 }
 
 fn chain(allocator: std.mem.Allocator, session: anytype, pending: u32, limit: usize, vocab: usize, early_stop: bool) !Draft {
+    return chainWithCalibrator(allocator, session, pending, limit, vocab, early_stop, null, types.BayesianCalibrator.default_surv_cutoff);
+}
+
+fn chainWithCalibrator(
+    allocator: std.mem.Allocator,
+    session: anytype,
+    pending: u32,
+    limit: usize,
+    vocab: usize,
+    early_stop: bool,
+    cal: ?*types.BayesianCalibrator,
+    surv_cutoff: f32,
+) !Draft {
     const n: usize = @min(limit, depth);
     var ids: [max_rows]u32 = undefined;
     var conf: [depth]f32 = undefined;
@@ -142,18 +160,41 @@ fn chain(allocator: std.mem.Allocator, session: anytype, pending: u32, limit: us
     errdefer allocator.free(logits);
     ids[0] = pending;
     var cum_p: f32 = 1;
+    var probe_budget: u8 = if (early_stop) (if (cal) |c| c.beginRoundLocked() else 0) else 0;
+    var stopped_early = false;
     var k: usize = 0;
     for (0..n) |i| {
         const pick = try session.step(ids[i], logits[i * vocab ..][0..vocab], i);
         k = i + 1;
         ids[k] = pick.id;
         conf[i] = pick.conf;
-        if (early_stop and k < n and shouldStop(&cum_p, pick.conf, i)) break;
+        if (early_stop and k < n) {
+            const stop = if (cal) |c|
+                c.shouldStopLocked(&cum_p, pick.conf, &probe_budget, surv_cutoff)
+            else
+                shouldStop(&cum_p, pick.conf, i);
+            if (stop) {
+                stopped_early = true;
+                break;
+            }
+        }
+    }
+    if (early_stop and n > 0) {
+        if (cal) |c| c.endRoundLocked(stopped_early);
     }
     if (k < n and vocab != 0) logits = try allocator.realloc(logits, k * vocab);
     const tokens = try allocator.dupe(u32, ids[0 .. k + 1]);
     errdefer allocator.free(tokens);
     return .{ .allocator = allocator, .ids = tokens, .conf = try allocator.dupe(f32, conf[0..k]), .logits = logits };
+}
+
+fn costPriorRatio(m: *const Model) struct { plain_ms: f32, step_ms: f32 } {
+    const has_g17 = @import("sushi_device").current().has(.matrix_g17);
+    const tp_on = @import("../tp_types.zig").on();
+    if (soloCostPriorsForTp(m.config.dim, m.stream == null, has_g17, tp_on)) |p| {
+        return .{ .plain_ms = p.plain_ms, .step_ms = p.step_ms };
+    }
+    return .{ .plain_ms = 0, .step_ms = 0 };
 }
 
 // Single-row priming and decode can write both stock RMS results directly into
@@ -445,20 +486,31 @@ pub fn draftBatch(m: *Model, reqs: []const *Request, pendings: []const u32, limi
         ids: [max_rows]u32 = undefined,
         conf: [depth]f32 = undefined,
         cum_p: f32 = 1,
+        probe_budget: u8 = 0,
         count: usize = 0,
         cap: usize,
     };
+    const early = earlyStopEnabled();
+    const bayes_on = types.bayesianBinsEnabled();
+    const cal: ?*types.BayesianCalibrator = if (bayes_on) types.bayesianCalibrator() else null;
+    const surv_cutoff: f32 = if (bayes_on) blk: {
+        const priors = costPriorRatio(m);
+        break :blk types.BayesianCalibrator.effectiveCutoff(priors.plain_ms, priors.step_ms, types.bayesianSurvCutoff());
+    } else types.BayesianCalibrator.default_surv_cutoff;
     var slots: [max_slots]Slot = undefined;
     var active: [max_slots]usize = undefined;
     var n: usize = 0;
     for (reqs, pendings, limits, 0..) |r, id, limit, i| {
-        slots[i] = .{ .cap = try draftCapacity(m, r, limit) };
+        const cap = try draftCapacity(m, r, limit);
+        slots[i] = .{
+            .cap = cap,
+            .probe_budget = if (early and cap > 0) (if (cal) |c| c.beginRoundLocked() else 0) else 0,
+        };
         slots[i].ids[0] = id;
-        if (slots[i].cap == 0) continue;
+        if (cap == 0) continue;
         active[n] = i;
         n += 1;
     }
-    const early = earlyStopEnabled();
     var hidden = api.none;
     defer api.free(hidden);
     var step: usize = 0;
@@ -497,7 +549,20 @@ pub fn draftBatch(m: *Model, reqs: []const *Request, pendings: []const u32, limi
             slot.ids[step + 1] = pick.id;
             slot.conf[step] = pick.conf;
             slot.count = step + 1;
-            if (slot.count == slot.cap or (early and shouldStop(&slot.cum_p, pick.conf, step))) continue;
+            if (slot.count == slot.cap) {
+                if (early) if (cal) |c| c.endRoundLocked(false);
+                continue;
+            }
+            if (early) {
+                const stop = if (cal) |c|
+                    c.shouldStopLocked(&slot.cum_p, pick.conf, &slot.probe_budget, surv_cutoff)
+                else
+                    shouldStop(&slot.cum_p, pick.conf, step);
+                if (stop) {
+                    if (cal) |c| c.endRoundLocked(true);
+                    continue;
+                }
+            }
             active[kept] = i;
             source[kept] = b;
             kept += 1;
@@ -506,10 +571,11 @@ pub fn draftBatch(m: *Model, reqs: []const *Request, pendings: []const u32, limi
     }
     var done: usize = 0;
     errdefer for (drafts_out[0..done]) |*d| d.deinit();
-    for (slots[0..reqs.len], drafts_out) |slot, *out| {
+    for (reqs, slots[0..reqs.len], drafts_out) |req, slot, *out| {
         const ids = try m.allocator.dupe(u32, slot.ids[0 .. slot.count + 1]);
         errdefer m.allocator.free(ids);
         out.* = .{ .allocator = m.allocator, .ids = ids, .conf = try m.allocator.dupe(f32, slot.conf[0..slot.count]) };
+        if (cal) |c| c.stashDraftLocked(@intFromPtr(req), out.ids, out.conf);
         done += 1;
     }
 }
@@ -637,12 +703,23 @@ fn runIndirect(m: *Model, req: *Request, pending: u32, cap: usize) !?Draft {
 
 fn run(m: *Model, req: *Request, pending: u32, limit: usize, sample: ?Sample) !Draft {
     const cap = try draftCapacity(m, req, limit);
-    if (sample == null and cap >= 2 and earlyStopEnabled() and indirectEnabled()) {
+    const bayes_on = types.bayesianBinsEnabled();
+    if (sample == null and cap >= 2 and earlyStopEnabled() and indirectEnabled() and !bayes_on) {
         if (try runIndirect(m, req, pending, cap)) |d| return d;
     }
     var session: Session = .{ .m = m, .req = req, .pos = req.cache.pos - 1, .hidden = try api.retain(req.hidden), .sample = sample };
     defer api.free(session.hidden);
-    return chain(m.allocator, &session, pending, cap, if (sample != null) m.config.vocab_size else 0, earlyStopEnabled() and !api.core_mod.dryOn());
+    const early_stop = earlyStopEnabled() and !api.core_mod.dryOn();
+    const vocab = if (sample != null) m.config.vocab_size else 0;
+    if (bayes_on) {
+        const cal = types.bayesianCalibrator();
+        const priors = costPriorRatio(m);
+        const cutoff = types.BayesianCalibrator.effectiveCutoff(priors.plain_ms, priors.step_ms, types.bayesianSurvCutoff());
+        const d = try chainWithCalibrator(m.allocator, &session, pending, cap, vocab, early_stop, cal, cutoff);
+        cal.stashDraftLocked(@intFromPtr(req), d.ids, d.conf);
+        return d;
+    }
+    return chain(m.allocator, &session, pending, cap, vocab, early_stop);
 }
 
 test "mistral5 draft feeds each chosen token and the previous hidden back through one layer" {
@@ -790,6 +867,9 @@ test "mistral5 draft solo priors split at Nano width and adapt to NAX vs non-NAX
         try std.testing.expectEqual(Priors{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 }, soloCostPriors(&xfm).?);
         xfm.config.hidden_size = 4097;
         try std.testing.expectEqual(Priors{ .plain_ms = 20.5, .step_ms = 2.2, .draft_ms = 1.0 }, soloCostPriors(&xfm).?);
+        try std.testing.expectEqual(Priors{ .plain_ms = 4.9, .step_ms = 0.45, .draft_ms = 0.8 }, soloCostPriorsForTp(4096, true, true, true).?);
+        try std.testing.expectEqual(Priors{ .plain_ms = 11.5, .step_ms = 1.25, .draft_ms = 1.0 }, soloCostPriorsForTp(5632, true, true, true).?);
+        try std.testing.expectEqual(null, soloCostPriorsForTp(5632, false, true, true));
     }
     {
         const non_nax_scope = device.withProfile(device.simdOnly());
@@ -801,6 +881,182 @@ test "mistral5 draft solo priors split at Nano width and adapt to NAX vs non-NAX
         try std.testing.expectEqual(Priors{ .plain_ms = 42.0, .step_ms = 7.5, .draft_ms = 4.5 }, soloCostPriors(&xfm).?);
         xfm.config.expert_resident = false;
         try std.testing.expectEqual(null, soloCostPriors(&xfm));
+    }
+}
+
+test "mistral5 bayesian calibrator bin lookup, shrinkage convergence, decay, monotonicity and probing" {
+    const Cal = types.BayesianCalibrator;
+
+    // 1. 9 edges -> 10 bins with monotonic lookup and safe boundary/NaN handling.
+    try std.testing.expectEqual(@as(usize, 10), Cal.num_bins);
+    try std.testing.expectEqual(@as(usize, 0), Cal.binOf(-0.5));
+    try std.testing.expectEqual(@as(usize, 0), Cal.binOf(std.math.nan(f32)));
+    try std.testing.expectEqual(@as(usize, 0), Cal.binOf(0.0));
+    try std.testing.expectEqual(@as(usize, 0), Cal.binOf(0.2999));
+    try std.testing.expectEqual(@as(usize, 1), Cal.binOf(0.30));
+    try std.testing.expectEqual(@as(usize, 2), Cal.binOf(0.50));
+    try std.testing.expectEqual(@as(usize, 3), Cal.binOf(0.65));
+    try std.testing.expectEqual(@as(usize, 4), Cal.binOf(0.75));
+    try std.testing.expectEqual(@as(usize, 5), Cal.binOf(0.85));
+    try std.testing.expectEqual(@as(usize, 6), Cal.binOf(0.90));
+    try std.testing.expectEqual(@as(usize, 7), Cal.binOf(0.95));
+    try std.testing.expectEqual(@as(usize, 8), Cal.binOf(0.98));
+    try std.testing.expectEqual(@as(usize, 9), Cal.binOf(0.995));
+    try std.testing.expectEqual(@as(usize, 9), Cal.binOf(1.0));
+    try std.testing.expectEqual(@as(usize, 9), Cal.binOf(1.5));
+    var prev_bin: usize = 0;
+    for (0..1001) |i| {
+        const c: f32 = @as(f32, @floatFromInt(i)) / 1000.0;
+        const b = Cal.binOf(c);
+        try std.testing.expect(b >= prev_bin);
+        prev_bin = b;
+    }
+
+    // 2. Cold-start identity and continuous within-bin & cross-bin monotonicity.
+    var cal: Cal = .{};
+    var prev_p: f32 = -1.0;
+    for ([_]f32{ 0.05, 0.25, 0.35, 0.55, 0.70, 0.80, 0.87, 0.92, 0.96, 0.99, 0.998 }) |c| {
+        const p = cal.predict(c);
+        try std.testing.expectApproxEqAbs(c, p, 1e-6);
+        try std.testing.expect(p > prev_p);
+        prev_p = p;
+    }
+
+    // 3. Bayesian shrinkage formula and convergence under overconfident rejects.
+    cal.observe(0.92, false);
+    // Single reject in bin 6: (0 + 10 * 0.92) / (1 + 10) = 9.2 / 11
+    try std.testing.expectApproxEqAbs(@as(f32, 9.2 / 11.0), cal.predict(0.92), 1e-5);
+    // Within bin 6 ([0.90, 0.95)), higher stated confidence remains strictly higher.
+    try std.testing.expect(cal.predict(0.94) > cal.predict(0.91));
+    for (0..300) |_| cal.observe(0.92, false);
+    // Steady-state bin_n = 1 / (1 - 0.98) = 50 -> (0 + 9.2) / 60 ~= 0.1533.
+    try std.testing.expectApproxEqAbs(@as(f32, 50.0), cal.bin_n[6], 0.2);
+    try std.testing.expectApproxEqAbs(@as(f32, 9.2 / 60.0), cal.predict(0.92), 0.01);
+
+    // 4. Exponential decay forgets old rejects when regime flips to 100% accept.
+    for (0..400) |_| cal.observe(0.92, true);
+    try std.testing.expect(cal.predict(0.92) > 0.95);
+
+    // 5. Env parsing and effective cutoff (cost ratio vs default 0.15 vs explicit override).
+    try std.testing.expect(!Cal.parseBoolEnv(null));
+    try std.testing.expect(!Cal.parseBoolEnv("0"));
+    try std.testing.expect(!Cal.parseBoolEnv("false"));
+    try std.testing.expect(!Cal.parseBoolEnv("off"));
+    try std.testing.expect(Cal.parseBoolEnv("1"));
+    try std.testing.expect(Cal.parseBoolEnv("true"));
+    try std.testing.expect(Cal.parseBoolEnv("ON"));
+    try std.testing.expectEqual(@as(?f32, null), Cal.parseSurvCutoff(null));
+    try std.testing.expectEqual(@as(?f32, null), Cal.parseSurvCutoff("0"));
+    try std.testing.expectEqual(@as(?f32, null), Cal.parseSurvCutoff("1.0"));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.12), Cal.parseSurvCutoff("0.12").?, 1e-6);
+    // Flash TP2 cost ratio 1.25 / 11.5 = 0.1087 < 0.15 -> default 0.15; non-NAX 7.5 / 42.0 = 0.1786 -> 0.1786.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.15), Cal.effectiveCutoff(11.5, 1.25, null), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 7.5 / 42.0), Cal.effectiveCutoff(42.0, 7.5, null), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.11), Cal.effectiveCutoff(11.5, 1.25, 0.11), 1e-6);
+
+    // 6. Stale-window probing activates only when joint acceptance >= 0.85 and stale_rounds >= probe_interval.
+    var probe_cal: Cal = .{};
+    for (0..30) |_| probe_cal.observe(0.80, false); // low joint acceptance
+    for (0..Cal.probe_interval) |_| probe_cal.endRound(true);
+    try std.testing.expectEqual(@as(u8, 0), probe_cal.beginRound());
+
+    var hi_cal: Cal = .{};
+    for (0..30) |_| hi_cal.observe(0.90, true); // joint acceptance = 1.0 >= 0.85
+    for (0..Cal.probe_interval - 1) |_| {
+        hi_cal.endRound(true);
+        try std.testing.expectEqual(@as(u8, 0), hi_cal.beginRound());
+    }
+    hi_cal.endRound(true);
+    try std.testing.expectEqual(@as(u8, 1), hi_cal.beginRound());
+    try std.testing.expectEqual(@as(u32, 0), hi_cal.stale_rounds);
+
+    // 7. Pending draft stash, verify prefix matching, stopping-time unbiased finish, and abort.
+    var fb_cal: Cal = .{};
+    const req_a: usize = 0x1001;
+    const req_b: usize = 0x2002;
+    const c_hi = @log(@as(f32, 0.90 / 0.10));
+    const c_mid = @log(@as(f32, 0.70 / 0.30));
+    const c_lo = @log(@as(f32, 0.40 / 0.60));
+    fb_cal.stashDraft(req_a, &.{ 10, 20, 30, 40 }, &.{ c_hi, c_mid, c_lo });
+    // PLD extended verify matches first 2 neural drafts (20, 30), diverges at 3rd (99 != 40).
+    fb_cal.markVerify(req_a, &.{ 10, 20, 30, 99, 100 });
+    fb_cal.finishVerify(req_a, 1); // k=0 accepted (bin 6), k=1 rejected (bin 3), k=2 not observed!
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), fb_cal.bin_ok[Cal.binOf(0.90)], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), fb_cal.bin_n[Cal.binOf(0.90)], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), fb_cal.bin_ok[Cal.binOf(0.70)], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), fb_cal.bin_n[Cal.binOf(0.70)], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), fb_cal.bin_n[Cal.binOf(0.40)], 1e-6);
+
+    // Abort clears pending without updating bins.
+    fb_cal.stashDraft(req_b, &.{ 5, 6, 7 }, &.{ c_lo, c_lo });
+    fb_cal.markVerify(req_b, &.{ 5, 6, 7 });
+    fb_cal.abortVerify(req_b);
+    fb_cal.finishVerify(req_b, 0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), fb_cal.bin_n[Cal.binOf(0.40)], 1e-6);
+}
+
+test "mistral5 bayesian chain adjusts stop-depth from calibration feedback and stale-window probing" {
+    const Cal = types.BayesianCalibrator;
+    const Probe = struct {
+        p: f32,
+        calls: usize = 0,
+        fn step(self: *@This(), id: u32, _: []f32, _: usize) !Pick {
+            self.calls += 1;
+            const c = if (std.math.isNan(self.p)) std.math.nan(f32) else @log(self.p / (1.0 - self.p));
+            return .{ .id = id + 1, .conf = c };
+        }
+    };
+
+    // Cold-start p=0.60 with cutoff=0.15: 0.6^1=0.60, 0.6^2=0.36, 0.6^3=0.216, 0.6^4=0.1296 < 0.15 -> stops at 4.
+    var cal: Cal = .{};
+    {
+        var probe: Probe = .{ .p = 0.60 };
+        var d = try chainWithCalibrator(std.testing.allocator, &probe, 7, depth, 0, true, &cal, 0.15);
+        defer d.deinit();
+        try std.testing.expectEqual(@as(usize, 4), probe.calls);
+    }
+
+    // Overconfident rejections in bin 2 ([0.50, 0.65)) pull p_hat down and shorten stop-depth.
+    for (0..40) |_| cal.observe(0.60, false);
+    {
+        var probe: Probe = .{ .p = 0.60 };
+        var d = try chainWithCalibrator(std.testing.allocator, &probe, 7, depth, 0, true, &cal, 0.15);
+        defer d.deinit();
+        try std.testing.expect(probe.calls < 4);
+    }
+
+    // Underconfident acceptances in bin 2 push p_hat up and extend stop-depth to full cap.
+    var cal_hi: Cal = .{};
+    for (0..120) |_| cal_hi.observe(0.60, true);
+    {
+        var probe: Probe = .{ .p = 0.60 };
+        var d = try chainWithCalibrator(std.testing.allocator, &probe, 7, depth, 0, true, &cal_hi, 0.15);
+        defer d.deinit();
+        try std.testing.expectEqual(depth, probe.calls);
+    }
+
+    // Stale-window probing extends a high-joint-acceptance stream by 1 extra step after probe_interval stops.
+    var cal_probe: Cal = .{};
+    for (0..40) |_| cal_probe.observe(0.95, true); // joint_accept = 1.0 >= 0.85, bin 2 untouched (p_hat = 0.60)
+    for (0..Cal.probe_interval) |_| {
+        var probe: Probe = .{ .p = 0.60 };
+        var d = try chainWithCalibrator(std.testing.allocator, &probe, 7, depth, 0, true, &cal_probe, 0.15);
+        defer d.deinit();
+        try std.testing.expectEqual(@as(usize, 4), probe.calls);
+    }
+    {
+        var probe: Probe = .{ .p = 0.60 };
+        var d = try chainWithCalibrator(std.testing.allocator, &probe, 7, depth, 0, true, &cal_probe, 0.15);
+        defer d.deinit();
+        try std.testing.expectEqual(@as(usize, 5), probe.calls);
+    }
+
+    // NaN confidence stops immediately at step 1 even when probe budget is available.
+    {
+        var probe: Probe = .{ .p = std.math.nan(f32) };
+        var d = try chainWithCalibrator(std.testing.allocator, &probe, 7, depth, 0, true, &cal_probe, 0.15);
+        defer d.deinit();
+        try std.testing.expectEqual(@as(usize, 1), probe.calls);
     }
 }
 
