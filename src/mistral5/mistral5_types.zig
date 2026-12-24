@@ -25,7 +25,10 @@ pub const CheckpointOpaque = opaque {};
 pub const mtp_checkpoint_depth: usize = 3;
 pub const mtp_depth: usize = 7;
 pub const mtp_max_rows: usize = mtp_depth + 1;
-pub const verify_max: usize = @max(12, mtp_max_rows);
+pub const dflash2_max_block: usize = 16;
+pub const dflash2_max_drafts: usize = dflash2_max_block - 1;
+pub const dflash2_max_rows: usize = dflash2_max_block;
+pub const verify_max: usize = @max(16, @max(dflash2_max_rows, mtp_max_rows));
 pub const max_batch: usize = 64;
 pub const index_name = "model.safetensors.index.json";
 
@@ -465,8 +468,8 @@ pub const BayesianCalibrator = struct {
 
     pub const PendingDraft = struct {
         req_key: usize = 0,
-        ids: [mtp_max_rows]u32 = @splat(0),
-        conf: [mtp_depth]f32 = @splat(0),
+        ids: [verify_max]u32 = @splat(0),
+        conf: [verify_max - 1]f32 = @splat(0),
         draft_len: u8 = 0,
         verified_len: u8 = 0,
         verifying: bool = false,
@@ -644,8 +647,8 @@ pub const BayesianCalibrator = struct {
             self.next_evict +%= 1;
             break :blk &self.pending[idx];
         };
-        const n_ids = @min(ids.len, mtp_max_rows);
-        const n_conf = @min(conf.len, @min(mtp_depth, n_ids -| 1));
+        const n_ids = @min(ids.len, verify_max);
+        const n_conf = @min(conf.len, @min(verify_max - 1, n_ids -| 1));
         slot.req_key = req_key;
         @memcpy(slot.ids[0..n_ids], ids[0..n_ids]);
         @memcpy(slot.conf[0..n_conf], conf[0..n_conf]);
@@ -682,7 +685,7 @@ pub const BayesianCalibrator = struct {
         for (&self.pending) |*slot| {
             if (slot.req_key != req_key) continue;
             const n: usize = if (slot.verifying) slot.verified_len else 0;
-            var conf_copy: [mtp_depth]f32 = undefined;
+            var conf_copy: [verify_max - 1]f32 = undefined;
             if (n > 0) @memcpy(conf_copy[0..n], slot.conf[0..n]);
             slot.req_key = 0;
             slot.verifying = false;

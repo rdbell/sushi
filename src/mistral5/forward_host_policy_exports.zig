@@ -77,6 +77,9 @@ pub const fns = struct {
     pub fn dflash2Dir() ?[]const u8 {
         return dflash2.configuredDir();
     }
+    pub fn dflash2BlockOverride() ?u32 {
+        return dflash2.configuredBlockOverride();
+    }
 };
 
 pub fn exportAll() void {

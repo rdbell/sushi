@@ -57,6 +57,9 @@ pub fn kvQuantRequestRefusal(kv: KVQuantConfig) ?[]const u8 {
 
 pub fn mtpDepthCap(config: *const ModelConfig) ?flags.MtpDepthCap {
     const c = @import("mistral5_config.zig").Config.ofPtr(config) orelse return null;
+    if (fwd_call.dflash2Dir() != null) {
+        return .{ .max_depth = @import("mistral5_types.zig").dflash2_max_drafts, .label = "Mistral 5's DFlash2 drafter" };
+    }
     const head = c.mtp orelse return null;
     if (head.n_layers == 0 or head.depth == 0) return null;
     return .{ .max_depth = max_verify_drafts, .label = "Mistral 5's MTP head" };
@@ -108,4 +111,11 @@ test "mistral5 accepts opt-in --dflash2 directory flag" {
     );
     try std.testing.expectEqual(@as(usize, 1), i);
     try std.testing.expectEqualStrings("/tmp/dflash2-nano", fwd_call.dflash2Dir().?);
+
+    // With DFlash2 configured, mtpDepthCap exposes the full 15-draft parallel block-16 depth.
+    const M5Config = @import("mistral5_config.zig").Config;
+    var config: ModelConfig = .{};
+    M5Config.set(&config, try M5Config.parseParamsJson(std.testing.allocator, @import("mistral5_fixtures.zig").config));
+    defer if (M5Config.ofMut(&config)) |c| c.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@import("mistral5_types.zig").dflash2_max_drafts, mtpDepthCap(&config).?.max_depth);
 }

@@ -928,7 +928,10 @@ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: A
     defer if (pending) |*p| p.deinit();
     var gdp_idx: usize = 0;
     var dsa_idx: usize = 0;
-    for (m.config.layerSlice(), m.weights.blocks, 0..) |spec, *weights, block_idx| {
+    const layers = m.config.layerSlice();
+    var last_block_tap: Arr = api.none;
+    defer api.free(last_block_tap);
+    for (layers, m.weights.blocks, 0..) |spec, *weights, block_idx| {
         var o: Ops = .{ .s = m.s };
         defer o.deinit();
         const cursor = if (spec.mixer == .gdp) &gdp_idx else &dsa_idx;
@@ -939,12 +942,20 @@ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: A
             if (m.dflash2) |df| {
                 if (df.config.targetTapIndex(block_idx)) |ti| {
                     try captureDflash2Tap(m, r, streams, &pending, ti, df.config.n_target_layers);
+                    if (block_idx + 1 == layers.len) {
+                        const tap_arr = if (r.verify) |*v| v.dflash2_taps_seq[ti] else r.dflash2.pending_taps[ti];
+                        api.free(last_block_tap);
+                        last_block_tap = try api.retain(tap_arr);
+                    }
                 }
             }
         }
     }
     const final: wide.Read = .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps };
-    const out = try readoutStreams(streams, &pending, final, m.config.wide_res.max_forget);
+    const out = if (last_block_tap.ctx != null)
+        try api.retain(last_block_tap)
+    else
+        try readoutStreams(streams, &pending, final, m.config.wide_res.max_forget);
     if (tp.on() and total_rows >= 64) tp.logOverlapStats(total_rows);
     return out;
 }

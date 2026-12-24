@@ -21,7 +21,7 @@ pub const uses_drafter_rounds = true;
 pub const Head = *Trunk;
 pub const checkpoint_depth = types.mtp_checkpoint_depth;
 pub const depth: usize = types.mtp_depth;
-pub const max_rows: usize = types.mtp_max_rows;
+pub const max_rows: usize = types.verify_max;
 
 inline fn asOffload(op: *types.OffloadRuntimeOpaque) *offload.Runtime {
     return @ptrCast(@alignCast(op));
@@ -30,13 +30,30 @@ inline fn asOffload(op: *types.OffloadRuntimeOpaque) *offload.Runtime {
 pub fn headOf(xfm: *Trunk, enabled: bool, _: ?*anyopaque) ?Head {
     if (!enabled) return null;
     const model = @import("mistral5_state.zig").ofConst(xfm).model orelse return null;
-    return if (types.callCore("modelMtpEnabled", .{model})) xfm else null;
+    return if (types.callCore("modelMtpEnabled", .{model}) or types.callCore("modelDflash2Enabled", .{model})) xfm else null;
 }
 
 pub const diag_env = "SUSHI_MISTRAL5_MTP_ROWS";
 pub fn drafterDiag() @import("../drafter_rows.zig").Diag {
     const value = std.c.getenv(diag_env) orelse return .off;
-    return @import("../drafter_rows.zig").parseDiag(std.mem.span(value), max_rows);
+    return @import("../drafter_rows.zig").parseDiag(std.mem.span(value), @intCast(max_rows));
+}
+
+fn isDflash2(xfm: *const Trunk) bool {
+    if (@import("mistral5_state.zig").ofConst(xfm).model) |op| {
+        const m: *const Model = @ptrCast(@alignCast(op));
+        return m.dflash2 != null;
+    }
+    return @import("mistral5_dflash2.zig").configuredDir() != null;
+}
+
+fn dflash2BlockSize(xfm: *const Trunk) u32 {
+    const df_mod = @import("mistral5_dflash2.zig");
+    if (@import("mistral5_state.zig").ofConst(xfm).model) |op| {
+        const m: *const Model = @ptrCast(@alignCast(op));
+        if (m.dflash2) |df| return df_mod.effectiveBlockSize(df.config.block_size);
+    }
+    return df_mod.effectiveBlockSize(@intCast(types.dflash2_max_block));
 }
 
 pub fn soloCostPriorsForTp(hidden_size: usize, expert_resident: bool, has_g17: bool, tp_on: bool) ?@import("../drafter_rows.zig").CostPriors {
@@ -65,7 +82,18 @@ pub fn soloCostPriorsFor(hidden_size: usize, expert_resident: bool, has_g17: boo
 
 pub fn soloCostPriors(xfm: *const Trunk) ?@import("../drafter_rows.zig").CostPriors {
     const has_g17 = @import("sushi_device").current().has(.matrix_g17);
-    return soloCostPriorsForTp(xfm.config.hidden_size, xfm.config.expert_resident, has_g17, @import("../tp_types.zig").on());
+    const tp_on = @import("../tp_types.zig").on();
+    if (isDflash2(xfm)) {
+        if (!xfm.config.expert_resident) return null;
+        if (has_g17) {
+            return if (tp_on)
+                .{ .plain_ms = 4.9, .step_ms = 0.40, .draft_ms = 2.4 }
+            else
+                .{ .plain_ms = 7.8, .step_ms = 0.55, .draft_ms = 2.4 };
+        }
+        return .{ .plain_ms = 16.0, .step_ms = 2.5, .draft_ms = 4.0 };
+    }
+    return soloCostPriorsForTp(xfm.config.hidden_size, xfm.config.expert_resident, has_g17, tp_on);
 }
 
 pub fn exactVerifyRowsFor(is_pair1: bool, has_g17: bool, max_h: usize) usize {
@@ -94,7 +122,8 @@ pub fn exactVerifyRows(xfm: *const Trunk) usize {
 }
 
 pub fn stageBlock(xfm: *const Trunk) u32 {
-    return @intCast(@min(@as(usize, depth), exactVerifyRows(xfm) -| 1));
+    const cap_drafts: usize = if (isDflash2(xfm)) @as(usize, dflash2BlockSize(xfm) -| 1) else depth;
+    return @intCast(@min(cap_drafts, exactVerifyRows(xfm) -| 1));
 }
 
 const shortlist = @import("mistral5_shortlist.zig");

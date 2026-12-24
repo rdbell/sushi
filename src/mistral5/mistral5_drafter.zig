@@ -14,7 +14,7 @@ const Ctx = trunk.ForwardCtx;
 pub const Hooks = struct {
     pub const Draft = mtp.Draft;
     pub const row_grammar = @import("../text_chat.zig").row_grammar;
-    pub const max_verify_rows: u8 = mtp.max_rows;
+    pub const max_verify_rows: u8 = @intCast(types.verify_max);
     pub const copy_narrow: usize = mtp.depth;
     pub const meter_env: [:0]const u8 = "SUSHI_MISTRAL5_MTP_STAGE_TIMES";
     pub const meter_tag: []const u8 = "[m5-mtp-stage]";
@@ -23,6 +23,17 @@ pub const Hooks = struct {
 
     pub const exactVerifyRowsFor = mtp.exactVerifyRowsFor;
     pub const exactVerifyRows = mtp.exactVerifyRows;
+
+    pub fn isParallelBlockDrafter(xfm: *Trunk) bool {
+        const m = fwd_call.of(xfm) catch return false;
+        return fwd_call.modelDflash2Enabled(m);
+    }
+
+    pub fn parallelBlockPinnedRows(xfm: *Trunk) ?usize {
+        if (!isParallelBlockDrafter(xfm)) return null;
+        const ov = fwd_call.dflash2BlockOverride() orelse return null;
+        return @min(@as(usize, ov), exactVerifyRows(xfm));
+    }
 
     pub fn widthExactFor(is_pair1: bool, has_g17: bool, max_h: usize) bool {
         return exactVerifyRowsFor(is_pair1, has_g17, max_h) >= 2;
@@ -37,7 +48,7 @@ pub const Hooks = struct {
     pub fn copyArm(xfm: *Trunk) ?dr.CopyArm {
         const exact_rows = exactVerifyRows(xfm);
         if (exact_rows < 2) return null;
-        return .{ .exact_rows = exact_rows, .block = @min(@as(usize, mtp.depth), exact_rows -| 1) };
+        return .{ .exact_rows = exact_rows, .block = @min(@as(usize, stageBlock(xfm)), exact_rows -| 1) };
     }
     pub fn drafterWindow(xfm: *Trunk) usize {
         return if (fwd_call.of(xfm)) |m| fwd_call.modelConfig(m).max_pos else |_| dr.default_drafter_window;
@@ -52,7 +63,10 @@ pub const Hooks = struct {
     pub fn hasHandover(xfm: *Trunk, ctx: *Ctx) bool {
         const m = fwd_call.of(xfm) catch return false;
         const r = fwd_call.modelRequest(m, ctx);
-        return r.hidden.ctx != null or r.dflash2.hasContext();
+        if (fwd_call.modelDflash2Enabled(m)) {
+            return r.dflash2.hasContext() and r.dflash2.totalLen() == r.cache.pos;
+        }
+        return r.hidden.ctx != null;
     }
 
     pub fn draft(xfm: *Trunk, ctx: *Ctx, t1: u32) !Draft {
@@ -204,17 +218,17 @@ pub const rounds = dr.Rounds(Hooks);
 pub const nextDrafterRound = rounds.nextDrafterRound;
 pub const drafterResumeAfterForced = rounds.drafterResumeAfterForced;
 
-test "mistral5 greedy verification keeps adaptive widths through eight rows" {
+test "mistral5 greedy verification keeps adaptive widths through sixteen rows" {
     var xfm: Trunk = undefined;
     xfm.config = .{};
     xfm.arch_state = .{};
     const exact = Hooks.widthExact(&xfm);
-    try std.testing.expectEqual(8, Hooks.max_verify_rows);
+    try std.testing.expectEqual(@as(u8, 16), Hooks.max_verify_rows);
     try std.testing.expectEqual(null, rounds.drafterFixedRows(.{ .temperature = 0 }, .{
         .min_rows = 1,
         .max_rows = Hooks.max_verify_rows,
     }, false, exact));
-    try std.testing.expectEqual(@as(usize, 8), Hooks.exactVerifyRowsFor(true, true, 4096));
+    try std.testing.expectEqual(@as(usize, 16), Hooks.exactVerifyRowsFor(true, true, 4096));
     try std.testing.expect(Hooks.widthExactFor(true, true, 4096));
     const flash_cap: usize = @min(
         @as(usize, Hooks.max_verify_rows),
@@ -226,13 +240,13 @@ test "mistral5 greedy verification keeps adaptive widths through eight rows" {
     try std.testing.expect(Hooks.widthExactFor(false, true, 7168));
 }
 
-test "mistral5 copy arm and stage meter follow the verify contract" {
+test "mistral5 copy arm, stage block, and DFlash2 block-16 verify follow the verify contract" {
     const device = @import("sushi_device");
     var xfm: Trunk = undefined;
     xfm.config = .{};
     xfm.arch_state = .{};
     const arm = Hooks.copyArm(&xfm) orelse return error.MissingCopyArm;
-    try std.testing.expectEqual(mtp.max_rows, arm.exact_rows);
+    try std.testing.expectEqual(@as(usize, types.verify_max), arm.exact_rows);
     try std.testing.expectEqual(mtp.depth, arm.block);
     try std.testing.expectEqual(mtp.depth, Hooks.copy_narrow);
     const M5Config = @import("mistral5_config.zig").Config;
@@ -242,24 +256,33 @@ test "mistral5 copy arm and stage meter follow the verify contract" {
     {
         const nax_scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
         defer nax_scope.end();
-        // Nano (max_h = 4096) stays on exact FP32 decode through 16 rows >= max_verify_rows (8).
+        // Nano (max_h = 4096) stays on exact FP32 decode through 16 rows == verify_max (16).
         M5Config.ofMut(&xfm.config).?.moe.expert_hidden_dim = 4096;
         try std.testing.expect(Hooks.widthExact(&xfm));
         const nano_arm = Hooks.copyArm(&xfm) orelse return error.MissingCopyArm;
-        try std.testing.expectEqual(@as(usize, mtp.max_rows), nano_arm.exact_rows);
-        try std.testing.expectEqual(@as(usize, mtp.depth), Hooks.stageBlock(&xfm));
+        try std.testing.expectEqual(@as(usize, types.verify_max), nano_arm.exact_rows);
+        try std.testing.expectEqual(@as(u32, mtp.depth), Hooks.stageBlock(&xfm));
+
+        // With DFlash2 configured, stageBlock opens to parallel block-16 (15 drafts) on Nano!
+        try std.testing.expect(fwd_call.setDflash2Dir("/tmp/nano-dflash2-test"));
+        defer fwd_call.clearDflash2Dir();
+        try std.testing.expectEqual(@as(u32, types.dflash2_max_drafts), Hooks.stageBlock(&xfm));
+        const df2_arm = Hooks.copyArm(&xfm) orelse return error.MissingCopyArm;
+        try std.testing.expectEqual(@as(usize, types.verify_max), df2_arm.exact_rows);
+        try std.testing.expectEqual(@as(usize, types.dflash2_max_drafts), df2_arm.block);
+        fwd_call.clearDflash2Dir();
 
         // Flash (max_h = 7168) caps width-exact verify and copy rounds at decodeTokensG17(7168).
         M5Config.ofMut(&xfm.config).?.moe.expert_hidden_dim = 7168;
         const flash_cap: usize = @min(
-            @as(usize, mtp.max_rows),
+            @as(usize, types.verify_max),
             @as(usize, @intCast(types.pair1DecodeTokensG17(7168))),
         );
         try std.testing.expectEqual(flash_cap >= 2, Hooks.widthExact(&xfm));
         const flash_arm = Hooks.copyArm(&xfm) orelse return error.MissingCopyArm;
         try std.testing.expectEqual(flash_cap, flash_arm.exact_rows);
         const expected_draft_cap = if (flash_cap < mtp.max_rows) flash_cap -| 1 else mtp.depth;
-        try std.testing.expectEqual(expected_draft_cap, Hooks.stageBlock(&xfm));
+        try std.testing.expectEqual(@as(u32, @intCast(expected_draft_cap)), Hooks.stageBlock(&xfm));
         try std.testing.expectEqual(expected_draft_cap, flash_arm.block);
     }
     {
@@ -268,7 +291,7 @@ test "mistral5 copy arm and stage meter follow the verify contract" {
         M5Config.ofMut(&xfm.config).?.moe.expert_hidden_dim = 7168;
         try std.testing.expect(Hooks.widthExact(&xfm));
         const simd_arm = Hooks.copyArm(&xfm) orelse return error.MissingCopyArm;
-        try std.testing.expectEqual(@as(usize, types.mtp_max_rows), simd_arm.exact_rows);
+        try std.testing.expectEqual(@as(usize, types.verify_max), simd_arm.exact_rows);
     }
     const cfg = rounds.meterConfig();
     try std.testing.expectEqualStrings("SUSHI_MISTRAL5_MTP_STAGE_TIMES", cfg.stage_env.?);

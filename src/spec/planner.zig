@@ -191,6 +191,9 @@ pub const Range = struct {
 pub const SoloPolicy = struct {
     pub const short_drafts: u32 = 2;
     pub const draft_ladder = [_]u32{ 2, 5, 8, 12, 15 };
+    pub const dflash2_bail_ewma: f32 = 0.5;
+    pub const dflash2_bail_min_rounds: u32 = 8;
+    pub const dflash2_bail_reprobe_ticks: u8 = 16;
     const ladder_up_thresh = [_]u32{ 2, 5, 7, 10, std.math.maxInt(u32) };
     const ladder_down_thresh = [_]u32{ 0, 1, 4, 6, 9 };
     const ladder_start_rung: u8 = 1;
@@ -217,6 +220,9 @@ pub const SoloPolicy = struct {
     low_stages: u2 = 0,
     draft_rung: u8 = ladder_start_rung,
     rung_low_streak: u8 = 0,
+    dflash2_accept_ewma: f32 = 3.0,
+    dflash2_rounds: u32 = 0,
+    dflash2_plain_skip: u8 = 0,
     gate: cost_model.EpisodeGate = cost_model.EpisodeGate.init(gate_cfg),
     calib: Calibration = identityCalibration(),
     calib_tail: Calibration = tailCalibration(),
@@ -276,6 +282,51 @@ pub const SoloPolicy = struct {
         self.cost.tick();
         if (self.range.floored()) return .round;
         return self.gate.next();
+    }
+
+    /// Parallel one-shot block-diffusion drafter (DFlash2) bailout predicate: never drops to plain
+    /// on sequential MTP per-token cost; bails only when acceptance EWMA is persistently `< 0.5`
+    /// drafts/round after `>= 8` rounds, and re-probes every `16` plain ticks.
+    pub fn dflash2ShouldBailPlain(self: *const SoloPolicy) bool {
+        if (self.range.floored()) return false;
+        return self.dflash2_rounds >= dflash2_bail_min_rounds and
+            self.dflash2_accept_ewma < dflash2_bail_ewma and
+            self.dflash2_plain_skip < dflash2_bail_reprobe_ticks;
+    }
+
+    pub fn dflash2Next(self: *SoloPolicy) cost_model.Action {
+        self.cost.tick();
+        if (self.dflash2ShouldBailPlain()) {
+            self.dflash2_plain_skip +|= 1;
+            return .plain;
+        }
+        self.dflash2_plain_skip = 0;
+        return .round;
+    }
+
+    pub fn dflash2ObserveRound(self: *SoloPolicy, accepted: u32) void {
+        self.dflash2_accept_ewma = 0.85 * self.dflash2_accept_ewma + 0.15 * @as(f32, @floatFromInt(accepted));
+        self.dflash2_rounds +|= 1;
+        self.dflash2_plain_skip = 0;
+    }
+
+    /// Parallel block verify width (`8..16` adaptive floor, or pinned `SUSHI_M5_DFLASH2_BLOCK`),
+    /// never collapsing a drafted DFlash2 block to 1 row after paying the fixed parallel draft cost.
+    pub fn dflash2VerifyRows(self: *const SoloPolicy, conf: []const f32, block_len: usize, pinned_rows: ?usize) usize {
+        const hi: usize = @min(@as(usize, self.range.max_rows), block_len);
+        const lo: usize = @min(@as(usize, self.range.min_rows), hi);
+        if (hi <= 1) return hi;
+        if (pinned_rows) |pin| return std.math.clamp(pin, lo, hi);
+        const ev_rows: usize = @min(@as(usize, self.rows(conf)), hi);
+        const floor_rows: usize = if (self.dflash2_accept_ewma >= 4.0)
+            @min(hi, 16)
+        else if (self.dflash2_accept_ewma >= 2.0)
+            @min(hi, 12)
+        else if (self.dflash2_accept_ewma >= 0.8)
+            @min(hi, 8)
+        else
+            @min(hi, 4);
+        return std.math.clamp(@max(ev_rows, floor_rows), lo, hi);
     }
 
     /// True when verify row scaling is SSD-streamed rather than a resident/TP load

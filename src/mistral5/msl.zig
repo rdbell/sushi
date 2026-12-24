@@ -1108,16 +1108,21 @@ pub const shortlist = struct {
         ,
     };
 
+    fn coarseBatchFilter(vals: []const custom.CtVal) bool {
+        return !(vals[0].int == 16 and vals[1].int > 44);
+    }
+
     pub const specs = scalar ++ [_]custom.KernelSpec{
         .{
             .name = "sushi_m5_coarse2_topk_batch",
             .inputs = scalar[1].inputs,
             .outputs = scalar[1].outputs,
             .params = &.{
-                .{ .name = "CAP", .kind = .ct_int, .ints = &.{ 4, 8 } },
+                .{ .name = "CAP", .kind = .ct_int, .ints = &.{ 4, 8, 16 } },
                 .{ .name = "WIDTH", .kind = .ct_int, .ints = &.{ 24, 44, 64 } },
                 .{ .name = "ROWS", .kind = .ignored },
             },
+            .filter = coarseBatchFilter,
             .source =
             \\const uint b=threadgroup_position_in_grid.x, l=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
             \\const uint width=codes_shape[1], stride=threadgroups_per_grid.x, k=width/4;
@@ -4899,5 +4904,458 @@ pub const mxfp4_nax = struct {
             .params = &.{ .{ .name = "TOPK", .kind = .fc_int }, .{ .name = "FUSE_ACT", .kind = .fc_bool }, .{ .name = "CLAMP", .kind = .fc_int } },
         },
         mixSpec("m5_mxfp4_mix"),
+    };
+};
+
+pub const dflash2 = struct {
+    /// Fused `GroupedDynamicCausalConv` (prepare `HALF=0`, finish `HALF=1`, optional fused residual add).
+    /// Strictly causal within a single draft block (`0..B-1`), zero cross-block bleed.
+    pub const gdc_spec: custom.KernelSpec = .{
+        .name = "sushi_m5_dflash2_gdc",
+        .inputs = &.{ input("x", .bfloat16), input("dyn", .bfloat16), input("base", .bfloat16), input("res", .bfloat16) },
+        .outputs = &.{output("out", .bfloat16)},
+        .params = &.{
+            .{ .name = "HALF", .kind = .fc_int },
+            .{ .name = "K_SZ", .kind = .fc_int },
+            .{ .name = "G_SZ", .kind = .fc_int },
+            .{ .name = "ADD_RES", .kind = .fc_bool },
+        },
+        .source =
+        \\const uint ch = thread_position_in_grid.x;
+        \\const uint t = thread_position_in_grid.y;
+        \\const uint B = uint(x_shape[0]);
+        \\const uint D = uint(x_shape[1]);
+        \\if (ch >= D || t >= B) return;
+        \\const uint k_sz = uint(K_SZ);
+        \\const uint g_sz = uint(G_SZ);
+        \\const uint groups = D / g_sz;
+        \\const uint g = ch / g_sz;
+        \\const uint half_idx = uint(HALF);
+        \\const uint dyn_stride = 2u * k_sz * groups;
+        \\const size_t dyn_row_off = size_t(t) * dyn_stride + size_t(half_idx) * k_sz * groups;
+        \\const size_t base_half_off = size_t(half_idx) * k_sz * D;
+        \\float acc = ADD_RES ? float(res[size_t(t) * D + ch]) : 0.0f;
+        \\const uint max_off = min(k_sz, t + 1u);
+        \\for (uint off = 0u; off < max_off; ++off) {
+        \\    const float bw = float(base[base_half_off + size_t(off) * D + ch]);
+        \\    const float dw = float(dyn[dyn_row_off + size_t(off) * groups + g]);
+        \\    const float xv = float(x[size_t(t - off) * D + ch]);
+        \\    acc = fma(bw + dw, xv, acc);
+        \\}
+        \\out[size_t(t) * D + ch] = bfloat16_t(acc);
+        ,
+    };
+
+    /// Fused split + SiLU + multiply over concatenated `[gate, up]` `[B, 2*inter]` -> `[B, inter]`.
+    pub const swiglu_spec: custom.KernelSpec = .{
+        .name = "sushi_m5_dflash2_swiglu",
+        .inputs = &.{input("gate_up", .bfloat16)},
+        .outputs = &.{output("out", .bfloat16)},
+        .params = &.{},
+        .source =
+        \\const uint col = thread_position_in_grid.x;
+        \\const uint t = thread_position_in_grid.y;
+        \\const uint B = uint(gate_up_shape[0]);
+        \\const uint two_inter = uint(gate_up_shape[1]);
+        \\const uint inter = two_inter >> 1u;
+        \\if (col >= inter || t >= B) return;
+        \\const size_t base = size_t(t) * two_inter;
+        \\const float g = float(gate_up[base + col]);
+        \\const float u = float(gate_up[base + inter + col]);
+        \\const float silu_g = (g >= 0.0f) ? (g / (1.0f + exp(-g))) : ((g * exp(g)) / (1.0f + exp(g)));
+        \\out[size_t(t) * inter + col] = bfloat16_t(silu_g * u);
+        ,
+    };
+
+    /// In-place append of `[1, n_kv, new_len, hd]` BF16 K/V into pre-allocated `[1, n_kv, cap_len, hd]`.
+    /// `meta[0] = pos_off`, `meta[1] = cap_len`.
+    pub const kv_append_spec: custom.KernelSpec = .{
+        .name = "sushi_m5_dflash2_kv_append",
+        .inputs = &.{ input("src_k", .bfloat16), input("src_v", .bfloat16), input("meta", .uint32) },
+        .outputs = &.{ output("dst_k", .bfloat16), output("dst_v", .bfloat16) },
+        .params = &.{},
+        .source =
+        \\const uint idx = thread_position_in_grid.x;
+        \\const uint h = thread_position_in_grid.y;
+        \\const uint n_kv = uint(src_k_shape[1]);
+        \\const uint new_len = uint(src_k_shape[2]);
+        \\const uint hd = uint(src_k_shape[3]);
+        \\if (h >= n_kv || idx >= new_len * hd) return;
+        \\const uint pos_off = meta[0];
+        \\const uint cap_len = meta[1];
+        \\const uint t = idx / hd;
+        \\const uint d = idx - t * hd;
+        \\const size_t src_off = (size_t(h) * new_len + t) * hd + d;
+        \\const size_t dst_off = (size_t(h) * cap_len + (pos_off + t)) * hd + d;
+        \\dst_k[dst_off] = src_k[src_off];
+        \\dst_v[dst_off] = src_v[src_off];
+        ,
+    };
+
+    /// Fused bidirectional GQA Flash-Decoding pass 1 over `[ctx_window, block]` without KV concat or GQA copy.
+    /// `meta = { vis_ctx, k_start, parts, scale_bits }`. Supports `hd <= 128` divisible by 4, any `B <= 32`.
+    pub const attn_p1_spec: custom.KernelSpec = .{
+        .name = "sushi_m5_dflash2_attn_p1",
+        .inputs = &.{
+            input("q", .bfloat16),
+            input("k_ctx", .bfloat16),
+            input("v_ctx", .bfloat16),
+            input("k_blk", .bfloat16),
+            input("v_blk", .bfloat16),
+            input("meta", .uint32),
+        },
+        .outputs = &.{
+            output("part_o", .float32),
+            output("part_m", .float32),
+            output("part_l", .float32),
+        },
+        .params = &.{},
+        .source =
+        \\const uint qh = threadgroup_position_in_grid.x;
+        \\const uint part = threadgroup_position_in_grid.y;
+        \\const uint sg = simdgroup_index_in_threadgroup;
+        \\const uint lane = thread_index_in_simdgroup;
+        \\const uint n_q = uint(q_shape[1]);
+        \\const uint B = uint(q_shape[2]);
+        \\const uint hd = uint(q_shape[3]);
+        \\const uint n_kv = uint(k_blk_shape[1]);
+        \\const uint cap_len = uint(k_ctx_shape[2]);
+        \\const uint vis_ctx = meta[0];
+        \\const uint k_start = meta[1];
+        \\const uint parts = meta[2];
+        \\const float scale = as_type<float>(meta[3]);
+        \\if (qh >= n_q || part >= parts) return;
+        \\const uint gqa = n_q / n_kv;
+        \\const uint kvh = qh / gqa;
+        \\const uint d_vec = hd >> 2u;
+        \\const bool active = lane < d_vec;
+        \\const uint k_total = vis_ctx + B;
+        \\const uint chunk = (k_total + parts - 1u) / parts;
+        \\const uint k_lo = part * chunk;
+        \\const uint k_hi = min(k_total, k_lo + chunk);
+        \\const size_t q_head_off = size_t(qh) * B * hd;
+        \\const size_t kc_head_off = size_t(kvh) * cap_len * hd;
+        \\const size_t kb_head_off = size_t(kvh) * B * hd;
+        \\for (uint b_base = 0u; b_base < B; b_base += 16u) {
+        \\    uint b_idx[4];
+        \\    float4 q_reg[4];
+        \\    float4 o_reg[4];
+        \\    float m_reg[4];
+        \\    float l_reg[4];
+        \\    #pragma unroll
+        \\    for (uint j = 0u; j < 4u; ++j) {
+        \\        const uint bi = b_base + sg + j * 4u;
+        \\        b_idx[j] = bi;
+        \\        o_reg[j] = float4(0.0f);
+        \\        m_reg[j] = -INFINITY;
+        \\        l_reg[j] = 0.0f;
+        \\        if (bi < B && active) {
+        \\            q_reg[j] = float4(*(const device bfloat4*)(q + q_head_off + size_t(bi) * hd + lane * 4u));
+        \\        } else {
+        \\            q_reg[j] = float4(0.0f);
+        \\        }
+        \\    }
+        \\    for (uint ki = k_lo; ki < k_hi; ++ki) {
+        \\        const device bfloat16_t* k_ptr;
+        \\        const device bfloat16_t* v_ptr;
+        \\        if (ki < vis_ctx) {
+        \\            const size_t off = kc_head_off + size_t(k_start + ki) * hd;
+        \\            k_ptr = k_ctx + off;
+        \\            v_ptr = v_ctx + off;
+        \\        } else {
+        \\            const size_t off = kb_head_off + size_t(ki - vis_ctx) * hd;
+        \\            k_ptr = k_blk + off;
+        \\            v_ptr = v_blk + off;
+        \\        }
+        \\        const float4 kv = active ? float4(*(const device bfloat4*)(k_ptr + lane * 4u)) : float4(0.0f);
+        \\        const float4 vv = active ? float4(*(const device bfloat4*)(v_ptr + lane * 4u)) : float4(0.0f);
+        \\        #pragma unroll
+        \\        for (uint j = 0u; j < 4u; ++j) {
+        \\            if (b_idx[j] < B) {
+        \\                const float s = simd_sum(dot(q_reg[j], kv)) * scale;
+        \\                const float new_m = max(m_reg[j], s);
+        \\                const float alpha = (m_reg[j] == -INFINITY) ? 0.0f : exp(m_reg[j] - new_m);
+        \\                const float p = (s == -INFINITY) ? 0.0f : exp(s - new_m);
+        \\                o_reg[j] = o_reg[j] * alpha + vv * p;
+        \\                l_reg[j] = l_reg[j] * alpha + p;
+        \\                m_reg[j] = new_m;
+        \\            }
+        \\        }
+        \\    }
+        \\    #pragma unroll
+        \\    for (uint j = 0u; j < 4u; ++j) {
+        \\        const uint bi = b_idx[j];
+        \\        if (bi < B) {
+        \\            const size_t mb_off = (size_t(part) * n_q + qh) * B + bi;
+        \\            if (active) {
+        \\                *(device float4*)(part_o + mb_off * hd + lane * 4u) = o_reg[j];
+        \\            }
+        \\            if (lane == 0u) {
+        \\                part_m[mb_off] = m_reg[j];
+        \\                part_l[mb_off] = l_reg[j];
+        \\            }
+        \\        }
+        \\    }
+        \\}
+        ,
+    };
+
+    /// Fused bidirectional GQA Flash-Decoding pass 2: combines split-K partitions and writes `[B, n_q * hd]` BF16.
+    pub const attn_p2_spec: custom.KernelSpec = .{
+        .name = "sushi_m5_dflash2_attn_p2",
+        .inputs = &.{ input("part_o", .float32), input("part_m", .float32), input("part_l", .float32) },
+        .outputs = &.{output("out", .bfloat16)},
+        .params = &.{},
+        .source =
+        \\const uint qh = threadgroup_position_in_grid.x;
+        \\const uint bi = threadgroup_position_in_grid.y;
+        \\const uint lane = thread_index_in_simdgroup;
+        \\const uint P = uint(part_m_shape[0]);
+        \\const uint n_q = uint(part_m_shape[1]);
+        \\const uint B = uint(part_m_shape[2]);
+        \\const uint hd = uint(part_o_shape[3]);
+        \\if (qh >= n_q || bi >= B) return;
+        \\const uint d_vec = hd >> 2u;
+        \\const bool active = lane < d_vec;
+        \\float global_m = -INFINITY;
+        \\for (uint p = 0u; p < P; ++p) {
+        \\    const size_t mb_off = (size_t(p) * n_q + qh) * B + bi;
+        \\    global_m = max(global_m, part_m[mb_off]);
+        \\}
+        \\float4 acc = float4(0.0f);
+        \\float total_l = 0.0f;
+        \\for (uint p = 0u; p < P; ++p) {
+        \\    const size_t mb_off = (size_t(p) * n_q + qh) * B + bi;
+        \\    const float lp = part_l[mb_off];
+        \\    if (lp > 0.0f) {
+        \\        const float w = exp(part_m[mb_off] - global_m);
+        \\        total_l += lp * w;
+        \\        if (active) {
+        \\            acc += (*(const device float4*)(part_o + mb_off * hd + lane * 4u)) * w;
+        \\        }
+        \\    }
+        \\}
+        \\const float inv_l = (total_l > 0.0f) ? (1.0f / total_l) : 0.0f;
+        \\if (active) {
+        \\    *(device bfloat4*)(out + (size_t(bi) * n_q + qh) * hd + lane * 4u) = bfloat4(acc * inv_l);
+        \\}
+        ,
+    };
+
+    /// Exact deterministic per-row top-K extraction on GPU (lowest token ID wins ties).
+    /// Supports both shortlist candidates (`MAPPED=true`, `N <= 1024` register fast-path) and full vocab (`MAPPED=false`).
+    pub const topk_spec: custom.KernelSpec = .{
+        .name = "sushi_m5_dflash2_topk",
+        .inputs = &.{ input("scores", .float32), input("ids", .uint32) },
+        .outputs = &.{ output("topk_ids", .uint32), output("topk_vals", .float32) },
+        .params = &.{
+            .{ .name = "TOP_K", .kind = .fc_int },
+            .{ .name = "MAPPED", .kind = .fc_bool },
+        },
+        .source =
+        \\const uint row = threadgroup_position_in_grid.y;
+        \\const uint lane = thread_index_in_simdgroup;
+        \\const uint sg = simdgroup_index_in_threadgroup;
+        \\const uint tid = sg * 32u + lane;
+        \\const uint n = uint(scores_shape[1]);
+        \\const uint top_k = uint(TOP_K);
+        \\const device float* row_scores = scores + size_t(row) * n;
+        \\const device uint* row_ids = MAPPED ? (ids + size_t(row) * n) : nullptr;
+        \\threadgroup float sg_val[8];
+        \\threadgroup uint sg_id[8];
+        \\threadgroup uint sg_idx[8];
+        \\threadgroup float tg_win_val;
+        \\threadgroup uint tg_win_id;
+        \\threadgroup uint tg_win_idx;
+        \\if (n <= 1024u) {
+        \\    float reg_v[4];
+        \\    uint reg_id[4];
+        \\    uint reg_idx[4];
+        \\    #pragma unroll
+        \\    for (uint j = 0u; j < 4u; ++j) {
+        \\        const uint idx = tid + j * 256u;
+        \\        if (idx < n) {
+        \\            reg_v[j] = row_scores[idx];
+        \\            reg_id[j] = MAPPED ? row_ids[idx] : idx;
+        \\            reg_idx[j] = idx;
+        \\        } else {
+        \\            reg_v[j] = -INFINITY;
+        \\            reg_id[j] = 0xffffffffu;
+        \\            reg_idx[j] = 0xffffffffu;
+        \\        }
+        \\    }
+        \\    for (uint ki = 0u; ki < top_k; ++ki) {
+        \\        float bv = -INFINITY;
+        \\        uint bi = 0xffffffffu;
+        \\        uint bidx = 0xffffffffu;
+        \\        #pragma unroll
+        \\        for (uint j = 0u; j < 4u; ++j) {
+        \\            const float z = reg_v[j];
+        \\            const uint vid = reg_id[j];
+        \\            const uint idx = reg_idx[j];
+        \\            if (idx != 0xffffffffu && (z > bv || (z == bv && (vid < bi || (vid == bi && idx < bidx))))) {
+        \\                bv = z; bi = vid; bidx = idx;
+        \\            }
+        \\        }
+        \\        const float sh = simd_max(bv);
+        \\        const uint sid = simd_min(bv == sh ? bi : 0xffffffffu);
+        \\        const uint sidx = simd_min((bv == sh && bi == sid) ? bidx : 0xffffffffu);
+        \\        if (lane == 0u) { sg_val[sg] = sh; sg_id[sg] = sid; sg_idx[sg] = sidx; }
+        \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\        if (sg == 0u) {
+        \\            const float lv = (lane < 8u) ? sg_val[lane] : -INFINITY;
+        \\            const uint lid = (lane < 8u) ? sg_id[lane] : 0xffffffffu;
+        \\            const uint lidx = (lane < 8u) ? sg_idx[lane] : 0xffffffffu;
+        \\            const float gh = simd_max(lv);
+        \\            const uint gid = simd_min(lv == gh ? lid : 0xffffffffu);
+        \\            const uint gidx = simd_min((lv == gh && lid == gid) ? lidx : 0xffffffffu);
+        \\            if (lane == 0u) {
+        \\                tg_win_val = gh;
+        \\                tg_win_id = gid;
+        \\                tg_win_idx = gidx;
+        \\                topk_ids[size_t(row) * top_k + ki] = gid;
+        \\                topk_vals[size_t(row) * top_k + ki] = gh;
+        \\            }
+        \\        }
+        \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\        const uint widx = tg_win_idx;
+        \\        #pragma unroll
+        \\        for (uint j = 0u; j < 4u; ++j) {
+        \\            if (reg_idx[j] == widx) { reg_v[j] = -INFINITY; reg_id[j] = 0xffffffffu; reg_idx[j] = 0xffffffffu; }
+        \\        }
+        \\    }
+        \\} else {
+        \\    float prev_v = INFINITY;
+        \\    uint prev_id = 0u;
+        \\    uint prev_idx = 0u;
+        \\    bool has_prev = false;
+        \\    for (uint ki = 0u; ki < top_k; ++ki) {
+        \\        float bv = -INFINITY;
+        \\        uint bi = 0xffffffffu;
+        \\        uint bidx = 0xffffffffu;
+        \\        for (uint idx = tid; idx < n; idx += 256u) {
+        \\            const float z = row_scores[idx];
+        \\            const uint vid = MAPPED ? row_ids[idx] : idx;
+        \\            if (has_prev && (z > prev_v || (z == prev_v && (vid < prev_id || (vid == prev_id && idx <= prev_idx))))) continue;
+        \\            if (z > bv || (z == bv && (vid < bi || (vid == bi && idx < bidx)))) {
+        \\                bv = z; bi = vid; bidx = idx;
+        \\            }
+        \\        }
+        \\        const float sh = simd_max(bv);
+        \\        const uint sid = simd_min(bv == sh ? bi : 0xffffffffu);
+        \\        const uint sidx = simd_min((bv == sh && bi == sid) ? bidx : 0xffffffffu);
+        \\        if (lane == 0u) { sg_val[sg] = sh; sg_id[sg] = sid; sg_idx[sg] = sidx; }
+        \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\        if (sg == 0u) {
+        \\            const float lv = (lane < 8u) ? sg_val[lane] : -INFINITY;
+        \\            const uint lid = (lane < 8u) ? sg_id[lane] : 0xffffffffu;
+        \\            const uint lidx = (lane < 8u) ? sg_idx[lane] : 0xffffffffu;
+        \\            const float gh = simd_max(lv);
+        \\            const uint gid = simd_min(lv == gh ? lid : 0xffffffffu);
+        \\            const uint gidx = simd_min((lv == gh && lid == gid) ? lidx : 0xffffffffu);
+        \\            if (lane == 0u) {
+        \\                tg_win_val = gh;
+        \\                tg_win_id = gid;
+        \\                tg_win_idx = gidx;
+        \\                topk_ids[size_t(row) * top_k + ki] = gid;
+        \\                topk_vals[size_t(row) * top_k + ki] = gh;
+        \\            }
+        \\        }
+        \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\        prev_v = tg_win_val;
+        \\        prev_id = tg_win_id;
+        \\        prev_idx = tg_win_idx;
+        \\        has_prev = true;
+        \\    }
+        \\}
+        ,
+    };
+
+    /// Fused GPU `CandidateSelector` sequential bilinear chain across slots `0..cap-1`.
+    /// Outputs ONLY `[cap + 1] u32` token IDs and `[cap] f32` calibrated log-odds confidences
+    /// (zero `[cap, V]` logits copy and zero second codebook-gather host sync).
+    pub const select_spec: custom.KernelSpec = .{
+        .name = "sushi_m5_dflash2_select",
+        .inputs = &.{
+            input("topk_ids", .uint32),
+            input("topk_vals", .float32),
+            input("gates", .bfloat16),
+            input("pred_cb", .bfloat16),
+            input("succ_cb", .bfloat16),
+            input("anchor", .uint32),
+        },
+        .outputs = &.{ output("out_ids", .uint32), output("out_conf", .float32) },
+        .params = &.{},
+        .source =
+        \\const uint tid = thread_index_in_threadgroup;
+        \\const uint lane = thread_index_in_simdgroup;
+        \\const uint sg = simdgroup_index_in_threadgroup;
+        \\const uint cap = uint(topk_ids_shape[0]);
+        \\const uint top_k = uint(topk_ids_shape[1]);
+        \\const uint rank = uint(gates_shape[1]);
+        \\if (rank > 512u || top_k == 0u || top_k > 64u) return;
+        \\threadgroup float pg[512];
+        \\threadgroup float adj_scores[64];
+        \\threadgroup uint cur_prev;
+        \\if (tid == 0u) {
+        \\    const uint a = anchor[0];
+        \\    out_ids[0] = a;
+        \\    cur_prev = a;
+        \\}
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\for (uint t = 0u; t < cap; ++t) {
+        \\    const uint prev_id = cur_prev;
+        \\    const size_t pred_off = size_t(prev_id) * rank;
+        \\    const size_t gate_off = size_t(t) * rank;
+        \\    for (uint r = tid; r < rank; r += 256u) {
+        \\        pg[r] = float(pred_cb[pred_off + r]) * float(gates[gate_off + r]);
+        \\    }
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    for (uint ki = sg; ki < top_k; ki += 8u) {
+        \\        const uint cand_id = topk_ids[size_t(t) * top_k + ki];
+        \\        const size_t succ_off = size_t(cand_id) * rank;
+        \\        float dot_val = 0.0f;
+        \\        for (uint r = lane; r < rank; r += 32u) {
+        \\            dot_val = fma(pg[r], float(succ_cb[succ_off + r]), dot_val);
+        \\        }
+        \\        dot_val = simd_sum(dot_val);
+        \\        if (lane == 0u) {
+        \\            adj_scores[ki] = topk_vals[size_t(t) * top_k + ki] + dot_val;
+        \\        }
+        \\    }
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    if (tid == 0u) {
+        \\        float best_sc = -INFINITY;
+        \\        uint best_id = 0xffffffffu;
+        \\        for (uint ki = 0u; ki < top_k; ++ki) {
+        \\            const float sc = adj_scores[ki];
+        \\            const uint cid = topk_ids[size_t(t) * top_k + ki];
+        \\            if (sc > best_sc || (sc == best_sc && cid < best_id)) {
+        \\                best_sc = sc;
+        \\                best_id = cid;
+        \\            }
+        \\        }
+        \\        float sum_exp = 0.0f;
+        \\        for (uint ki = 0u; ki < top_k; ++ki) {
+        \\            sum_exp += exp(adj_scores[ki] - best_sc);
+        \\        }
+        \\        const float conf = clamp(-log(max(sum_exp - 1.0f, 1e-6f)), -12.0f, 12.0f);
+        \\        out_ids[t + 1u] = best_id;
+        \\        out_conf[t] = conf;
+        \\        cur_prev = best_id;
+        \\    }
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\}
+        ,
+    };
+
+    pub const specs: []const custom.KernelSpec = &.{
+        gdc_spec,
+        swiglu_spec,
+        kv_append_spec,
+        attn_p1_spec,
+        attn_p2_spec,
+        topk_spec,
+        select_spec,
     };
 };

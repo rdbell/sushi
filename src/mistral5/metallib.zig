@@ -17,6 +17,7 @@ const modules = .{
     msl.mlp,
     msl.moe,
     msl.mxfp4_nax,
+    msl.dflash2,
 };
 
 pub const specs: []const KernelSpec = blk: {
@@ -73,6 +74,7 @@ pub const safehighk: KernelSpec = .{
         .{ .name = "B_PACK0", .kind = .fc_int, .default_int = 0 },
         .{ .name = "B_PACK1", .kind = .fc_int, .default_int = 0 },
         .{ .name = "B_PACK2", .kind = .fc_int, .default_int = 0 },
+        .{ .name = "B_PACK3", .kind = .fc_int, .default_int = 0 },
     },
     .source =
     \\const uint lane = thread_index_in_simdgroup;
@@ -82,7 +84,7 @@ pub const safehighk: KernelSpec = .{
     \\const uint e_lo = uint(E_LO);
     \\const uint e_hi = uint(E_HI);
     \\const uint count = T * topk;
-    \\if (T < 2u || T > 12u || topk == 0u || topk > 16u || n_exp == 0u || n_exp > 512u || topk > n_exp) {
+    \\if (T < 2u || T > 16u || topk == 0u || topk > 16u || n_exp == 0u || n_exp > 512u || topk > n_exp) {
     \\    for (uint i = lane; i < count; i += 32u) {
     \\        const uint e = ids[i];
     \\        const float w = weights[i];
@@ -97,9 +99,9 @@ pub const safehighk: KernelSpec = .{
     \\    }
     \\    return;
     \\}
-    \\const uint b_pack[3] = { uint(B_PACK0), uint(B_PACK1), uint(B_PACK2) };
-    \\threadgroup uint tg_ids[192];
-    \\threadgroup float tg_wts[192];
+    \\const uint b_pack[4] = { uint(B_PACK0), uint(B_PACK1), uint(B_PACK2), uint(B_PACK3) };
+    \\threadgroup uint tg_ids[256];
+    \\threadgroup float tg_wts[256];
     \\for (uint i = lane; i < count; i += 32u) {
     \\    tg_ids[i] = ids[i];
     \\    tg_wts[i] = weights[i];
@@ -204,8 +206,8 @@ pub const safehighk: KernelSpec = .{
     ,
 };
 
-test "mistral5 metallib catalog resolves all 88 Nano and Flash kernel specs" {
-    try std.testing.expectEqual(@as(usize, 88), specs.len);
+test "mistral5 metallib catalog resolves all 95 Nano and Flash kernel specs" {
+    try std.testing.expectEqual(@as(usize, 95), specs.len);
     const Checker = struct {
         alloc: std.mem.Allocator,
         seen: *std.StringHashMapUnmanaged(void),

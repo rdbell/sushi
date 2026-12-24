@@ -961,6 +961,9 @@ pub const Model = struct {
             );
         } else null;
         errdefer if (df2) |df| df.deinit();
+        if (df2) |df| if (api.streamIsGpu(s)) {
+            try df.warmPipelines(bound.output.mode, c.vocab_size, c.dim);
+        };
         // The shallow copy shares the caller's map until handoff. No fallible work may follow.
         var storage = w.*;
         for (vision_keys.items) |k| {
@@ -1106,7 +1109,7 @@ pub const Model = struct {
             for (groups[0..i]) |prev| if (prev.req == r) return error.InvalidMistral5Input;
             if (r.mtp_enabled != self.mtp_enabled) return error.Mistral5CacheLayoutMismatch;
             if (r.verify) |*v| {
-                if (v.recorded or n > mtp.max_rows or n != v.n or !std.mem.eql(u32, g.ids, v.ids[0..v.n])) return error.SpecDecodeUnsupported;
+                if (v.recorded or n > types.verify_max or n != v.n or !std.mem.eql(u32, g.ids, v.ids[0..v.n])) return error.SpecDecodeUnsupported;
             } else if (n != 1) return error.InvalidMistral5Input;
             @memcpy(ids[total..][0..n], g.ids);
             batch[i] = .{ .req = r, .rows = n };
@@ -1365,9 +1368,13 @@ pub const Model = struct {
             for (0..v.dflash2_n_targets) |ti| {
                 const full_tap = v.dflash2_taps_seq[ti];
                 if (full_tap.ctx == null) return error.TensorShape;
-                const sliced = try rows(full_tap, 0, keep_rows);
-                defer api.free(sliced);
-                r.dflash2.pending_taps[ti] = try api.copyOwned(sliced);
+                if (keep_rows == v.n) {
+                    r.dflash2.pending_taps[ti] = try api.retain(full_tap);
+                } else {
+                    const sliced = try rows(full_tap, 0, keep_rows);
+                    defer api.free(sliced);
+                    r.dflash2.pending_taps[ti] = try api.copyOwned(sliced);
+                }
                 r.dflash2.n_targets = @intCast(ti + 1);
             }
         }
@@ -1641,10 +1648,10 @@ test "mistral5 recorded verify abort handles cold, convolution-only and untouche
     try std.testing.expect(!layers[2].cold and layers[2].state.ctx == untouched);
 }
 
-test "mistral5 verify accepts widths through twelve" {
-    var r: Request = .{ .limit = 12 };
+test "mistral5 verify accepts widths through sixteen" {
+    var r: Request = .{ .limit = types.verify_max };
     defer r.deinit();
-    try r.beginVerify(&@as([12]u32, @splat(1)));
+    try r.beginVerify(&@as([types.verify_max]u32, @splat(1)));
 }
 
 // Store both inputs directly so a wrong shift, offset or rejected write is visible without weights.
