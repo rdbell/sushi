@@ -239,9 +239,10 @@ pub fn ledgerTermsForWithMtp(c: *const Config, kv_bits: u64, _: u64, copy_cap: u
     const active = mtp_on and c.mtp != null;
     const rows: u64 = if (active) max_verify_rows else 1;
     const poolBytes = @import("../tensor/pool_class.zig").poolBytes;
-    // Two grid banks, state, ids, confidences and one parameter buffer per step in the open pass.
+    // Two grid banks, state, ids, confidences and gate parameters. Flash can also hold a draw key per step.
     const steps = max_verify_rows - 1;
-    const gate = if (active) 2 * poolBytes((steps - 1) * @import("../mtp_gate.zig").max_gate_slots * 12) + (3 + steps) * poolBytes(24) else 0;
+    const keys: u64 = if (c.dim > 4096) steps * poolBytes(@sizeOf([2]u32)) else 0;
+    const gate = if (active) 2 * poolBytes((steps - 1) * @import("../mtp_gate.zig").max_gate_slots * 12) + (3 + steps) * poolBytes(24) + keys else 0;
     const rate = stateBytesPerToken(c, kv_bits) +| if (active) drafterBytesPerToken(c) else 0;
     const hidden = @as(u64, c.dim) *| @sizeOf(f32);
     const rollback = if (active) gdpVerifyBytes(c, rows) +| rate *| (rows - 1) +| (rows + 1) *| hidden else 0;
@@ -498,6 +499,10 @@ test "mistral5 Flash-422B GDP history, DSA token cost, and MTP BF16 KV billing" 
     try std.testing.expectEqual(8496, base.per_token);
     try std.testing.expectEqual(8496 + 1156, spec.per_token);
     try std.testing.expectEqual(spec.fixed + 4096 + 7 * 9652, spec.at(7));
+    const hidden = @as(u64, c.dim) * @sizeOf(f32);
+    const rollback = gdpVerifyBytes(&c, max_verify_rows) + (max_verify_rows - 1) * spec.per_token + (max_verify_rows + 1) * hidden;
+    const gates = 2 * 32768 + (3 + 7 + 7) * 16384;
+    try std.testing.expectEqual(stateFixedBytes(&c, 8) + logitsBytes(&c, max_verify_rows) + max_verify_rows * hidden + rollback + gates, spec.fixed);
 }
 
 test "mistral5 one shared draft layer and fixed GDP history" {

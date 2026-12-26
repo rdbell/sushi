@@ -2,12 +2,7 @@
 //! Pure MSL leaf — zero runtime Metal, MLX, or architecture imports.
 const metal_keys = @import("../../metal_keys.zig");
 
-pub const HEADER = metal_keys.HEADER ++
-    \\static inline uint sushi_draw_key(float x) { return sushi_float_key(x); }
-    \\static inline float sushi_draw_unkey(uint k) {
-    \\  return as_type<float>((k & 0x80000000u) ? (k ^ 0x80000000u) : ~k);
-    \\}
-    \\static inline float sushi_draw_val(float x) { return x == x ? metal::min(x, FLT_MAX) : -INFINITY; }
+pub const GUMBEL =
     \\static inline uint sushi_draw_mix(uint h) {
     \\  h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
     \\  return h;
@@ -18,6 +13,15 @@ pub const HEADER = metal_keys.HEADER ++
     \\  const float u = (float(h >> 9) + 0.5f) * 1.1920928955078125e-7f;
     \\  return -metal::precise::log(-metal::precise::log(u));
     \\}
+;
+
+pub const HEADER = metal_keys.HEADER ++
+    \\static inline uint sushi_draw_key(float x) { return sushi_float_key(x); }
+    \\static inline float sushi_draw_unkey(uint k) {
+    \\  return as_type<float>((k & 0x80000000u) ? (k ^ 0x80000000u) : ~k);
+    \\}
+    \\static inline float sushi_draw_val(float x) { return x == x ? metal::min(x, FLT_MAX) : -INFINITY; }
+++ "\n" ++ GUMBEL ++ "\n" ++
     \\static inline float sushi_draw_unif(uint k0, uint k1) {
     \\  const uint h = sushi_draw_mix(sushi_draw_mix(k0) + k1);
     \\  return (float(h >> 9) + 0.5f) * 1.1920928955078125e-7f;

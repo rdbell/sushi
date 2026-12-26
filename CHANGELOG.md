@@ -7,6 +7,8 @@ earlier history is mlx-serve's, in that project's changelog.
 ## Unreleased
 
 - MTP can skip rejected draft steps on Mistral 5 Flash when a flat residual previously forced the whole chain to run.
+- Mistral 5 Flash on two G17 ranks can reuse the target sampler's position keys when proposing
+  tokens for unseeded requests at the default sampling settings. The full model still verifies every proposal.
 
 - Bento supports optional FP32 WAVA and beam search for PAIR1 W18, with unchanged defaults for v2 and v3.
 - Bento speeds up dense PAIR1 W18 encoding by sharing a lookup table across tiles and keeping the same packed output.

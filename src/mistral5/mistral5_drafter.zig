@@ -62,6 +62,24 @@ pub const Hooks = struct {
 
     pub const stochasticDraftEnabled = mtp.stochasticDraftEnabled;
 
+    // Preserve explicit-seed replay, including the old choice of adaptive verify widths.
+    fn proposalSample(p: sampler.SamplingParams) ?u64 {
+        if (p.seed != null or p.temperature != 1 or p.top_k != 0 or p.top_p != 1 or !(p.min_p <= 0.005) or
+            sampler.penaltyActive(p) or p.constraint != null or p.call_force != null) return null;
+        return p.draw_root;
+    }
+
+    fn keyedLoad(config: *const @import("../model.zig").ModelConfig, world: u32, g17: bool) bool {
+        return g17 and world == 2 and config.expert_resident and config.hidden_size > 4096 and
+            types.codecOf(config) == .mxfp4_ragged;
+    }
+
+    pub fn proposalRoot(xfm: *Trunk, p: sampler.SamplingParams) ?u64 {
+        const root = proposalSample(p) orelse return null;
+        if (!tp.on() or !keyedLoad(&xfm.config, tp.effSize(), @import("sushi_device").current().has(.matrix_g17))) return null;
+        return root;
+    }
+
     pub fn draftMeasured(xfm: *Trunk, ctx: *Ctx, t1: u32, limit: ?u32, meter: ?*dr.RoundMeter) !Draft {
         const m = try fwd_call.of(xfm);
         const r = fwd_call.modelRequest(m, ctx);
@@ -287,4 +305,40 @@ test "mistral5 copy arm and stage meter follow the verify contract" {
     const cfg = rounds.meterConfig();
     try std.testing.expectEqualStrings("SUSHI_MISTRAL5_MTP_STAGE_TIMES", cfg.stage_env.?);
     try std.testing.expectEqualStrings("[m5-mtp-stage]", cfg.stage_tag);
+}
+
+test "mistral5 keyed proposal is confined to unseeded default sampling" {
+    const p: sampler.SamplingParams = .{ .temperature = 1, .draw = 43, .draw_root = 9 };
+    try std.testing.expectEqual(@as(?u64, 9), Hooks.proposalSample(p));
+    var filtered = p;
+    filtered.min_p = 0.005;
+    try std.testing.expectEqual(@as(?u64, 9), Hooks.proposalSample(filtered));
+    const fallback = [_]sampler.SamplingParams{
+        .{ .temperature = 1, .draw_root = 7, .seed = 7 },
+        .{ .temperature = 0.7, .draw_root = 7 },
+        .{ .temperature = 0, .draw_root = 7 },
+        .{ .temperature = 1 },
+        .{ .temperature = 1, .draw_root = 7, .top_k = 1 },
+        .{ .temperature = 1, .draw_root = 7, .top_p = 0.8 },
+        .{ .temperature = 1, .draw_root = 7, .repeat_penalty = 1.2 },
+        .{ .temperature = 1, .draw_root = 7, .min_p = 0.1 },
+    };
+    for (fallback) |f| try std.testing.expectEqual(null, Hooks.proposalSample(f));
+}
+
+test "mistral5 keyed proposal selects resident G17 ragged Flash TP2 only" {
+    const expect = std.testing.expect;
+    var cfg: @import("../model.zig").ModelConfig = .{ .expert_resident = true, .hidden_size = 5632, .expert_layout = .mxfp4_w12_ragged };
+    try expect(Hooks.keyedLoad(&cfg, 2, true));
+    try expect(!Hooks.keyedLoad(&cfg, 1, true));
+    try expect(!Hooks.keyedLoad(&cfg, 4, true));
+    try expect(!Hooks.keyedLoad(&cfg, 2, false));
+    cfg.expert_layout = .pair1_w12;
+    try expect(!Hooks.keyedLoad(&cfg, 2, true));
+    cfg.expert_layout = .mxfp4_w12_ragged;
+    cfg.expert_resident = false;
+    try expect(!Hooks.keyedLoad(&cfg, 2, true));
+    cfg.expert_resident = true;
+    cfg.hidden_size = 3072;
+    try expect(!Hooks.keyedLoad(&cfg, 2, true));
 }

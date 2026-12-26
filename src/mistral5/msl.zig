@@ -1021,6 +1021,21 @@ pub const shortlist = struct {
         },
     };
 
+    pub const draw_pick: custom.KernelSpec = .{
+        .name = "sushi_m5_draft_draw_pick",
+        .inputs = &.{ input("logits", .float32), input("ids", .uint32), input("draw", .uint32) },
+        .outputs = scalar[3].outputs,
+        .params = &.{},
+        .header = @import("../kernels/msl/sampler.zig").GUMBEL,
+        .source =
+        \\const uint l=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup, t=sg*32+l;
+        \\const uint n=1024;
+        \\const bool MAPPED=true;
+        \\threadgroup float scores[1024];
+        \\for(uint i=t;i<n;i+=256)
+        \\    scores[i]=logits[i]+0.85f*sushi_draw_gumbel(ids[i],draw[0],draw[1]);
+        ++ "\n" ++ pickBody,
+    };
     const fast6 = fast6_msl;
     pub const build_g1: custom.KernelSpec = .{
         .name = "sushi_m5_build_coarse2_g1",
@@ -1237,6 +1252,7 @@ pub const shortlist = struct {
         build_g1,
         build_bf16,
         bf16_rerank,
+        draw_pick,
     };
 };
 

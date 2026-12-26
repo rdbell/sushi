@@ -135,9 +135,37 @@ fn rerankDraft(m: *Model, x: A, ids: A, groups: c_int, n: c_int) !A {
     return api.launch1(kernel, &.{ x, o.weight, o.scales, ids }, &cfg);
 }
 
+pub const Draw = struct {
+    root: u64,
+    base: u64,
+
+    pub fn at(self: Draw, i: usize) [2]u32 {
+        return @import("../tensor/random.zig").drawKey(self.root, self.base +% i);
+    }
+};
+
+fn drawLaunch(scores: A, ids: A, draw: [2]u32) !DevicePick {
+    if (api.size(scores) != buckets or api.size(ids) != buckets) return error.TensorShape;
+    const args = try api.newData(&draw, &.{2}, .uint32);
+    defer api.free(args);
+    var cfg: api.KernelConfig = .{ .grid = .{ 256, 1, 1 }, .group = .{ 256, 1, 1 } };
+    try cfg.addOutput(&.{1}, .uint32);
+    try cfg.addOutput(&.{1}, .float32);
+    const result = try api.launch2(try mlp.kernel(msl.draw_pick), &.{ scores, ids, args }, &cfg);
+    return .{ .id = result[0], .conf = result[1] };
+}
+
+pub fn pickWithDraw(m: *Model, h: A, draw: [2]u32) !Pick {
+    return readPick(try pickDevice(m, h, draw), m.config.vocab_size);
+}
+
 /// Device-only single-row draft pick returning `[1] uint32` token id and `[1] float32` confidence
 /// without calling `evalAll`, allowing multi-step single-CB indirect-dispatch chaining.
 pub fn pickDraftDevice(m: *Model, h: A) !DevicePick {
+    return pickDevice(m, h, null);
+}
+
+pub fn pickDevice(m: *Model, h: A, draw: ?[2]u32) !DevicePick {
     const o = m.weights.output;
     const v: c_int = @intCast(m.config.vocab_size);
     const d: c_int = @intCast(m.config.dim);
@@ -160,6 +188,7 @@ pub fn pickDraftDevice(m: *Model, h: A) !DevicePick {
             defer api.free(ids);
             const scores = try rerankDraft(m, if (o.mode == .bf16) h else x, ids, groups, 1);
             defer api.free(scores);
+            if (draw) |key| if (groups == buckets) return drawLaunch(scores, ids, key);
             return pickLaunch(scores, ids);
         }
     }
@@ -236,6 +265,16 @@ pub fn warmBatchPipelines(
     const v: c_int = std.math.cast(c_int, vocab) orelse return;
     const d: c_int = std.math.cast(c_int, dim) orelse return;
     if (!supportsCoarse(mode, v, d)) return;
+
+    // Keyed single-slot sampling uses its own pipeline even when batching is off.
+    if (dim > 4096 and candidateCount(v) == buckets) {
+        const scores = try api.zeros(&.{buckets}, .float32);
+        defer api.free(scores);
+        const ids = try api.zeros(&.{buckets}, .uint32);
+        defer api.free(ids);
+        const draw: Draw = .{ .root = 0, .base = 0 };
+        _ = try readPick(try drawLaunch(scores, ids, draw.at(0)), vocab);
+    }
 
     // Warm `sushi_m5_coarse2_topk_batch` for both CAP=4 (n=2) and CAP=8 (n=5) at the model's WIDTH bucket.
     {
@@ -397,6 +436,35 @@ pub fn checkRecall() !void {
     var hits: usize = 0;
     inline for (0..128) |i| hits += @intFromBool(peak[i] == retained[i]);
     try std.testing.expect(hits * 100 > 99 * 128);
+}
+
+pub fn checkDrawPick() !void {
+    try api.requireGpu();
+    const was = api.engine.setEnabled(true);
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const draw: Draw = .{ .root = 19, .base = 37 };
+    var scores: [buckets]f32 = undefined;
+    var ids: [buckets]u32 = undefined;
+    for (0..buckets) |i| {
+        ids[i] = @intCast(191 * i + 45);
+        scores[i] = @as(f32, @floatFromInt(i % 11)) / 4;
+    }
+    const logits = try api.newData(&scores, &.{buckets}, .float32);
+    defer api.free(logits);
+    const map = try api.newData(&ids, &.{buckets}, .uint32);
+    defer api.free(map);
+    for (0..7) |step| {
+        const key = @import("../tensor/random.zig").drawKey(19, 37 + step);
+        var perturbed: [buckets]f32 = undefined;
+        for (scores, ids, &perturbed) |score, id, *z|
+            z.* = score + 0.85 * @import("../sampler_draw.zig").gumbel(id, key);
+        const expected = referencePick(&perturbed, &ids);
+        const result = try readPick(try drawLaunch(logits, map, draw.at(step)), 262144);
+        try std.testing.expectEqual(expected.id, result.id);
+        try std.testing.expectApproxEqAbs(expected.conf, result.conf, 0.001);
+    }
 }
 
 pub fn checkGpu() !void {

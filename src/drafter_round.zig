@@ -598,6 +598,13 @@ pub fn Rounds(comptime A: type) type {
                             break :blk try A.draftMeasuredSampled(xfm, &self.ctx, t1, lim, self.sampling, stochastic_round_root, stochastic_draw_base, meter);
                         }
                     }
+                    // A keyed proposal only predicts the existing position draw. The full
+                    // target below still consumes that draw, even on disagreement.
+                    if (comptime @hasDecl(A, "proposalRoot")) {
+                        if (A.proposalRoot(xfm, self.sampling)) |root| {
+                            break :blk try A.draftMeasuredSampled(xfm, &self.ctx, t1, lim, self.sampling, root, self.sampling.draw, meter);
+                        }
+                    }
                     break :blk try A.draftMeasured(xfm, &self.ctx, t1, lim, meter);
                 } else try A.draft(xfm, &self.ctx, t1);
                 block_len = block.?.ids.len;

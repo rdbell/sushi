@@ -2,7 +2,7 @@
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.md), [engine-arch-seam](engine-arch-seam.md), [engine-prefix-cache](engine-prefix-cache.md), [engine-expert-streaming](engine-expert-streaming.md).
 
-> Constraints: **Sushi Cooler only** (`cooler = .{ .opt_out = null }`, no MLX fallback; `87` precompiled Metal kernel specs in `src/mistral5/metallib.zig`), **`kv_quant = 8` only** (`sym_i8_gs16` DSA cache), and **`pair_major` W16 `PAIR1` only** for STQ packs (`reads_pack_order = false`).
+> Constraints: **Sushi Cooler only** (`cooler = .{ .opt_out = null }`, no MLX fallback; `88` precompiled Metal kernel specs in `src/mistral5/metallib.zig`), **`kv_quant = 8` only** (`sym_i8_gs16` DSA cache), and **`pair_major` W16 `PAIR1` only** for STQ packs (`reads_pack_order = false`).
 
 ---
 
@@ -92,6 +92,14 @@ Implemented in `src/mistral5/mistral5_mtp.zig`, `src/mistral5/mistral5_drafter.z
 - **Stays resident beside streamed experts:** `streamed_mtp_head` supports `.mxfp4_w12`, `.mxfp4_w12_ragged`, and `.pair1_w12`; skipped completely when `--no-mtp` (`skips_mtp_weights_when_off = true`).
 - **MTP KV precision:** `applyRuntimeFlags(true)` enables `sym_i8_gs16` KV (`708 B/tok`) on the MTP head by default (`--mtp-head-kv-quant` is a no-op alias on Mistral 5); BF16 MTP KV is `1,156 B/tok`.
 - **Greedy & sampled shortlist drafting:** both greedy and unseeded sampled requests (`stochasticDraftEnabled = false`) draft from the persistent coarse-2 sign-bit + row-mean shortlist (`mistral5_shortlist.zig`, `draftTableBytes`, 64-bit `size_t` row/scale offsets so `coarseGeometry` admits `v * d >= 2^32`) and check sampled drafts via position-keyed draws instead of evaluating full FP32 `lm_head` + host copy per token. `coarse2_topk_batch` streams 1 vocab row/iter with TG-resident `peaks`/`winners`/`bias` (`WIDTH in {24, 44, 64}`) to stay below Apple10's 96/128-GPR cliffs.
+- **Default sampled Flash TP2 proposals.** On a resident ragged MXFP4 Flash load on two G17 ranks, solo MTP
+  reranks its 1,024 candidates with `logit + 0.85 * gumbel(drawKey(root, draw + step), vocab_id)` for
+  unseeded temperature 1 requests with top-p 1, top-k 0, min-p up to 0.005, no penalties, no grammar and no
+  forced tool. The 0.85 factor discounts noise in the approximate head. The selected score margin feeds the
+  existing early stop. Only the full verifier consumes draws, applies the target filters and accepts or
+  corrects a proposal. This does not use stochastic rejection sampling. Explicit seeds, greedy decoding,
+  grouped drafting and the full-head fallback keep their previous proposal path. The Flash MTP bill includes
+  one two-word key buffer per possible step in the open pass.
 - **Width exactness & copy arm (`exactVerifyRows`, `stageBlock`, `copyArm`):** `FAST6-G1`, `FAST8`, and raw MXFP4 (`pack == null`) keep bit-exact dot order across `1..8` rows (`exactVerifyRows = 8`). On M5 (`matrix_g17`), `PAIR1` caps at `decodeTokensG17(expert_hidden_dim)` (`4` on Flash `7168`, `8` on Nano `<= 4096`), and ragged MXFP4/hybrid packs additionally cap at `exactLosslessRowsG17(naxMinRows(), top_k) = min(8, nax_min_rows -| 1, 512 / max(top_k, 1))` (with default `nax_min_rows = 25` and `top_k = 10`, still `8`; lower when `SUSHI_M5_NAX_MIN_ROWS` or `top_k` triggers sorted INT8 NAX). `stageBlock` = `exactVerifyRows -| 1`, and `copyArm` / `drafterFixedRows` share the same limit.
 - **Device-aware cost priors (`soloCostPriors`, resident loads only, `streamed = false`):**
   - NAX (`matrix_g17`): Nano (`dim <= 4096`) `plain 7.8 / step 0.7 / draft 0.8 ms`; Flash (`dim > 4096`) `plain 20.5 / step 2.2 / draft 1.0 ms`.
@@ -147,6 +155,6 @@ Implemented in `src/mistral5/mistral5_mtp.zig`, `src/mistral5/mistral5_drafter.z
 - **Calibration (`mistral5_calib_capture.zig`):** resident capture backing `arch.kld` with resumable `calib_meta.json` (Fisher statistics, token/window offsets, per-bank binary streams).
 - **Module Tree (`src/mistral5/`):**
   - **Host-tier:** `mistral5_config.zig`, `mistral5_chat.zig`, `mistral5_flags.zig`, `mistral5_bill.zig`, `mistral5_slab_layout.zig`, `mistral5_fixtures.zig`.
-  - **Cooler Kernels (`metallib.zig`, 87 specs):** `mistral5_wide_res.zig`, `mistral5_gdp.zig`, `mistral5_gdp_prefill.zig`, `mistral5_gdp_trace.zig`, `mistral5_attn.zig`, `mistral5_index.zig`, `mistral5_mlp.zig`, `mistral5_moe.zig`, `mistral5_mxfp4_nax.zig`, `mistral5_lossless_kernels.zig`, `mistral5_pair1_moe.zig`, `mistral5_shortlist.zig`.
+  - **Cooler Kernels (`metallib.zig`, 88 specs):** `mistral5_wide_res.zig`, `mistral5_gdp.zig`, `mistral5_gdp_prefill.zig`, `mistral5_gdp_trace.zig`, `mistral5_attn.zig`, `mistral5_index.zig`, `mistral5_mlp.zig`, `mistral5_moe.zig`, `mistral5_mxfp4_nax.zig`, `mistral5_lossless_kernels.zig`, `mistral5_pair1_moe.zig`, `mistral5_shortlist.zig`.
   - **Runtime & Serving:** `arch.zig`, `mistral5_model.zig`, `mistral5_forward.zig`, `mistral5_tp.zig`, `mistral5_weights.zig`, `mistral5_store.zig`, `mistral5_load.zig`, `mistral5_state.zig`, `mistral5_stream.zig`, `mistral5_mtp.zig`, `mistral5_drafter.zig`, `mistral5_sched.zig`, `mistral5_prefix.zig`, `mistral5_offload.zig`, `mistral5_vision.zig`, `mistral5_media.zig`, `mistral5_contract.zig`, `mistral5_calib_capture.zig`, `arch_tests.zig`, `mistral5_batch_test.zig`, `mistral5_offload_test.zig`, `mistral5_pack_load_test.zig`.
 - **Tests & Oracles:** `tests/dump_mistral5_template.py`, `tests/dump_mistral5_tiny.py`, `tests/test_mistral5_prompt_tokens.sh`.

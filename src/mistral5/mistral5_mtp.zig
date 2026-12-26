@@ -488,6 +488,7 @@ const Session = struct {
     pos: usize,
     hidden: Arr,
     sample: ?Sample,
+    draw: ?shortlist.Draw = null,
 
     fn step(self: *Session, id: u32, row: []f32, i: usize) !Pick {
         const emb = try self.m.embed(&.{id});
@@ -502,13 +503,14 @@ const Session = struct {
             @memcpy(row, try api.hostResult(f32, scores, null));
             return sample.pick(self.m.allocator, row, i);
         }
+        if (self.draw) |draw| return shortlist.pickWithDraw(self.m, h, draw.at(i));
         return shortlist.pickDraft(self.m, h);
     }
 };
 
 /// Drafts only overwrite the uncommitted tail. Target replay replaces those KV rows.
 pub fn draft(m: *Model, req: *Request, pending: u32, limit: usize) !Draft {
-    return run(m, req, pending, limit, null);
+    return run(m, req, pending, limit, null, null);
 }
 
 /// Off: a draft here keeps no GPU logits, so a sampled draft pays the full head, a host copy and a host verdict
@@ -518,13 +520,18 @@ pub fn stochasticDraftEnabled() bool {
 }
 
 pub fn draftSampled(m: *Model, req: *Request, pending: u32, limit: usize, sampling: sampler.SamplingParams, round_root: u64, draw_base: u64) !Draft {
+    if (!stochasticDraftEnabled()) {
+        // Only the proposal borrows the target key. There is no draft distribution
+        // or rejection draw, and a failed proposal is settled by the normal verdict.
+        return run(m, req, pending, limit, null, .{ .root = round_root, .base = draw_base });
+    }
     if (!spec.stochasticSpecEligible(sampling)) return draft(m, req, pending, limit);
     return run(m, req, pending, limit, .{
         .sampling = sampling,
         .suppress = if (sampling.suppress_mask) |mask| try api.hostResult(bool, mask, null) else null,
         .root = round_root,
         .base = draw_base,
-    });
+    }, null);
 }
 
 fn draftCapacity(m: *Model, req: *Request, limit: usize) !usize {
@@ -904,6 +911,7 @@ pub fn draftBatch(m: *Model, reqs: []const *Request, pendings: []const u32, limi
                     slot.cum_p,
                     slot.ids[1..],
                     slot.conf[0..],
+                    null,
                 )) |k| {
                     slot.count = k;
                     break;
@@ -980,6 +988,7 @@ fn runIndirectFrom(
     init_cum_p: f32,
     tokens_dst: []u32,
     confs_dst: []f32,
+    draw: ?shortlist.Draw,
 ) !?usize {
     if (api.core_mod.dryOn() or req.offload_rt != null or cap > depth or start_step >= cap or cap - start_step < 2) return null;
     if (tokens_dst.len < cap or confs_dst.len < cap) return error.TensorShape;
@@ -1033,7 +1042,7 @@ fn runIndirectFrom(
         const h = try predict(m, req, pos0 + (i - start_step), emb, hidden, false);
         api.free(hidden);
         hidden = h;
-        const dp = try shortlist.pickDraftDevice(m, h);
+        const dp = try shortlist.pickDevice(m, h, if (draw) |d| d.at(i) else null);
         api.free(prev_tok);
         prev_tok = dp.id;
         defer api.free(dp.conf);
@@ -1090,10 +1099,10 @@ fn runIndirectFrom(
 /// early-exit gating (`sushi_mtp_indirect_gate_step`). Reduces up to 7 CPU-GPU syncs/round to 1.
 /// Caller must reserve uncommitted KV rows via `draftCapacity(m, req, limit)` first.
 /// Returns `null` when unavailable (dry recording or gate incompatibility fallback).
-fn runIndirect(m: *Model, req: *Request, pending: u32, cap: usize) !?Draft {
+fn runIndirect(m: *Model, req: *Request, pending: u32, cap: usize, draw: ?shortlist.Draw) !?Draft {
     var tok_buf: [depth]u32 = undefined;
     var conf_buf: [depth]f32 = undefined;
-    const k = (try runIndirectFrom(m, req, req.cache.pos - 1, req.hidden, pending, 0, cap, 1.0, &tok_buf, &conf_buf)) orelse return null;
+    const k = (try runIndirectFrom(m, req, req.cache.pos - 1, req.hidden, pending, 0, cap, 1.0, &tok_buf, &conf_buf, draw)) orelse return null;
     var tokens = try m.allocator.alloc(u32, k + 1);
     errdefer m.allocator.free(tokens);
     tokens[0] = pending;
@@ -1102,12 +1111,12 @@ fn runIndirect(m: *Model, req: *Request, pending: u32, cap: usize) !?Draft {
     return .{ .allocator = m.allocator, .ids = tokens, .conf = conf, .logits = &.{} };
 }
 
-fn run(m: *Model, req: *Request, pending: u32, limit: usize, sample: ?Sample) !Draft {
+fn run(m: *Model, req: *Request, pending: u32, limit: usize, sample: ?Sample, draw: ?shortlist.Draw) !Draft {
     const cap = try draftCapacity(m, req, limit);
     if (sample == null and cap >= 2 and earlyStopEnabled() and indirectEnabled()) {
-        if (try runIndirect(m, req, pending, cap)) |d| return d;
+        if (try runIndirect(m, req, pending, cap, draw)) |d| return d;
     }
-    var session: Session = .{ .m = m, .req = req, .pos = req.cache.pos - 1, .hidden = try api.retain(req.hidden), .sample = sample };
+    var session: Session = .{ .m = m, .req = req, .pos = req.cache.pos - 1, .hidden = try api.retain(req.hidden), .sample = sample, .draw = draw };
     defer api.free(session.hidden);
     return chain(m.allocator, &session, pending, cap, if (sample != null) m.config.vocab_size else 0, earlyStopEnabled() and !api.core_mod.dryOn());
 }
@@ -1599,7 +1608,7 @@ test "mistral5 draft batch matches independent mixed positions and limits" {
         var ref = try chain(a, &direct, id, ref_cap, 0, true);
         defer ref.deinit();
         const gated_cap = try draftCapacity(&m, r, limit);
-        var gated = (try runIndirect(&m, r, id, gated_cap)) orelse return error.TestUnexpectedNull;
+        var gated = (try runIndirect(&m, r, id, gated_cap, null)) orelse return error.TestUnexpectedNull;
         defer gated.deinit();
         try std.testing.expectEqualSlices(u32, ref.ids, gated.ids);
         try std.testing.expectEqualSlices(f32, ref.conf, gated.conf);
@@ -1664,7 +1673,7 @@ test "mistral5 draft batch matches independent mixed positions and limits" {
         defer api.free(zero_norm);
         m.weights.mtp.?.norm = zero_norm;
         const stop_cap = try draftCapacity(&m, reqs[2], 4);
-        var gated = (try runIndirect(&m, reqs[2], ids[2], stop_cap)) orelse return error.TestUnexpectedNull;
+        var gated = (try runIndirect(&m, reqs[2], ids[2], stop_cap, null)) orelse return error.TestUnexpectedNull;
         defer gated.deinit();
         try std.testing.expectEqual(@as(usize, 1), gated.conf.len);
         try std.testing.expectEqual(lengths[2], reqs[2].cache.pos);
@@ -1686,4 +1695,8 @@ test "mistral5 draft batch matches independent mixed positions and limits" {
             try std.testing.expectEqualSlices(f32, sg.conf, g.conf);
         }
     }
+}
+
+test "mistral5 keyed proposal maps verifier draws to vocabulary ids" {
+    try shortlist.checkDrawPick();
 }
