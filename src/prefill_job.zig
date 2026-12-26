@@ -66,6 +66,47 @@ pub fn stepChunkWidth(cur_chunk: usize, cap: usize) usize {
     return if (cap > 0) @min(cur_chunk, cap) else cur_chunk;
 }
 
+fn splitEditTail(pos: usize, end: usize, loop_end: usize, retain: u32, tail: usize) ?usize {
+    // Keep the prompt endpoint for exact replays and enough room for the generated turn.
+    if (tail == 0 or retain < 4 or end != loop_end or end < 4096) return null;
+    if (end -| pos < 512 or end -| pos <= tail) return null;
+    return end - tail;
+}
+
+test "prefill_job: suffix edit keeps both the earlier and final checkpoint" {
+    try testing.expectEqual(@as(?usize, 11936), splitEditTail(8192, 12000, 12000, 8, 64));
+    try testing.expectEqual(null, splitEditTail(8192, 12000, 12000, 8, 0));
+    try testing.expectEqual(null, splitEditTail(8192, 12000, 12000, 8, 4096));
+    try testing.expectEqual(null, splitEditTail(11936, 12000, 12000, 8, 64));
+    try testing.expectEqual(null, splitEditTail(0, 8192, 12000, 8, 64));
+    try testing.expectEqual(null, splitEditTail(0, 1024, 1024, 8, 64));
+    try testing.expectEqual(null, splitEditTail(0, 12000, 12000, 3, 64));
+    try testing.expectEqual(null, splitEditTail(8188, 8192, 8192, 8, 64));
+}
+
+fn editCheckpointLimit(edit: bool, cap: u32) u32 {
+    // Reserve the final prompt and decode slots now. Otherwise a full cache
+    // drops the nearby point when the turn commits its reply.
+    return if (edit and cap >= 4) cap - 2 else cap;
+}
+
+test "prefill_job: suffix edit point survives a full list and decode-end capture" {
+    const a = testing.allocator;
+    var points: std.ArrayList(SSMCheckpoint) = .empty;
+    defer points.deinit(a);
+    const cap = 8;
+    for (1..9) |i| try points.append(a, .{ .pos = 8192 * i, .layers = &.{} });
+    for ([_]usize{ 72580, 72644, 72666 }, 0..) |pos, i| {
+        try points.append(a, .{ .pos = pos, .layers = &.{} });
+        prefill_plan.thinHeldCheckpoints(a, &points, editCheckpointLimit(i == 0, cap), .min_span_recency);
+    }
+    try testing.expectEqual(cap, points.items.len);
+    try testing.expectEqual(8192, points.items[0].pos);
+    try testing.expectEqual(72580, points.items[5].pos);
+    try testing.expectEqual(72644, points.items[6].pos);
+    try testing.expectEqual(72666, points.items[7].pos);
+}
+
 /// Minimum eligible prompts for both scheduler recruitment and joint forwarding.
 pub const PACKED_GROUP_MIN_ROWS: usize = 2;
 /// The most packed rows that forward in one joint batch: bounded by `prefill_rows.GROUP_MAX_ROWS` (8) so Cooler's
@@ -866,6 +907,13 @@ pub const PrefillJob = struct {
                 prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
         else
             prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive);
+        const edit_pos = if (self.want_ssm_cp and self.cp_grid > 0 and !self.has_vision and
+            self.packed_row == null and cap == 0 and step_chunk == base_step and options.lean_points != null and
+            options.write_through_hook == null and prefix_arch.restorePointModel(xfm))
+            splitEditTail(self.pos, end, self.loop_end, options.lean_checkpoint_max, prefix_arch.editTail(xfm))
+        else
+            null;
+        if (edit_pos) |p| end = p;
         const is_macro_chunk = step_chunk > base_step and (end - self.pos) > base_step;
         if (is_macro_chunk) {
             const rem_tail = (end - self.pos) % base_step;
@@ -887,7 +935,7 @@ pub const PrefillJob = struct {
             // A narrower width can follow the owner's step-down at this boundary, never below the ladder's floor.
             const floor: usize = if (self.adapt_chunked and options.width_priced) @min(self.cap_adapt, prefill_plan.PREFILL_CHUNK_FLOOR) else std.math.maxInt(usize);
             ctx.ahead_min_rows = if (options.skip_unread_tails and end < self.loop_end) @min(ahead_end - end, floor) else 0;
-            ctx.holds_point = self.want_ssm_cp and self.cp_grid > 0 and (end + self.ssm_cp_offset) % self.cp_grid == 0;
+            ctx.holds_point = self.want_ssm_cp and self.cp_grid > 0 and (edit_pos != null or (end + self.ssm_cp_offset) % self.cp_grid == 0);
         }
         defer ctx.ahead_ids = &.{};
         defer ctx.prefill_rest = 0;
@@ -1041,7 +1089,7 @@ pub const PrefillJob = struct {
         // are realized; the snapshot is just a refcount-share of the
         // already-resident state.
         const abs_end_for_cp2 = end + self.ssm_cp_offset;
-        if (self.want_ssm_cp and self.cp_grid > 0 and abs_end_for_cp2 % self.cp_grid == 0 and prefix_arch.restorableCheckpoint(self.arch_request, abs_end_for_cp2)) {
+        if (self.want_ssm_cp and self.cp_grid > 0 and (edit_pos != null or abs_end_for_cp2 % self.cp_grid == 0) and prefix_arch.restorableCheckpoint(self.arch_request, abs_end_for_cp2)) {
             // A packed suffix has already advanced the live state past this stride boundary.
             const packed_cp = if (self.packed_row) |row| row.takeCheckpoint(abs_end_for_cp2) else null;
             const cp = packed_cp orelse try generate_mod.capturePrefillCheckpoint(allocator, xfm, ctx, self.arch_request, abs_end_for_cp2, options.write_through_hook != null);
@@ -1059,7 +1107,7 @@ pub const PrefillJob = struct {
             }
             // Thin the interior, never the oldest (#330): drop-oldest survivors covered only
             // the last `max * stride` tokens and left no affordable trim point.
-            const freed = prefill_plan.thinHeld(allocator, &self.ssm_checkpoints, options.ssm_checkpoint_max, self.cp_thin, options.lean_points, options.lean_checkpoint_max);
+            const freed = prefill_plan.thinHeld(allocator, &self.ssm_checkpoints, options.ssm_checkpoint_max, self.cp_thin, options.lean_points, editCheckpointLimit(edit_pos != null, options.lean_checkpoint_max));
             if (freed and mlx.engine.isStream(xfm.outStream())) {
                 if (xfm.config.static_ledger == null) mlx.engine.trimFreeAbove(mlx.engine.offledgerPoolKeepBytes()) else mlx.engine.trim();
             }

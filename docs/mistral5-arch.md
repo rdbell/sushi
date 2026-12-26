@@ -133,6 +133,12 @@ Implemented in `src/mistral5/mistral5_mtp.zig`, `src/mistral5/mistral5_drafter.z
   - Prefill chunk cap (`prefillChunkCap`): allows up to `free / 2` for chunk scratch while reserving `ctx_kv_bytes + 512 MiB` safety floor; `prefillScratchBytesFor` keeps the non-NAX tail peak for shorter tails, and `requestBill` bounds `fwd` by `seq -| warm.matched_tokens`.
 - **Prefix Cache (`mistral5_prefix.zig`, `mistral5_sched.zig`, `arch.zig`):**
   - Detached restore points on `checkpoint_stride = 4096`; a prefill holds `checkpointMax = 1` (+ replacement), a RAM entry up to `entry_checkpoint_cap = 8` (the newest with the rows, the older ones [lean](engine-prefix-cache.md#lean-points): fixed GDP state and handover alone), SSD keeps `disk_checkpoint_cap` (`default_disk_checkpoint_cap`).
+  - On resident ragged MXFP4 Flash on two G17 ranks, a RAM-only cache can retain one extra point 64 tokens
+    before the final prompt checkpoint. This lets a short edit near the end reuse the preceding GDP state.
+    It requires at least 4,096 prefill rows, a final chunk of at least 512 rows, and room for at least four points.
+    Packed, interleaved, vision, KV-offloaded, and SSD write-through paths keep their existing chunking.
+    The eight-point limit still applies. A full list can lose an older interior point, so edits farther back
+    may need more replay. Splitting a prefill chunk can change floating-point kernel selection.
   - [Decode-end restore point](engine-prefix-cache.md#decode-end-points): `armDecodeEndPoint` / `takeDecodeEndPoint` captures a detached GDP/DSA/MTP restore point at exact committed decode end on natural EOS (including accepted drafted `</s>`) across solo/grouped drafter rounds and joined plain decode when `mistral5_chat.replyEdgesSurvive` passes, avoiding `lost N: no-point` re-prefill of previous assistant output on append-only turns while keeping the prompt-end point lean in RAM.
   - Cache layout namespaces (`cacheLayoutNamespace`, `diskLayoutKey`):
     - RAM/SSD KV: `"mistral5-gdp-dsa-v3"`, `"mistral5-gdp-dsa-mtp-v3"`, `"mistral5-gdp-dsa-mtp-i8gs16-v3"` (`v3` isolates `sym_i8_gs16` 576 B/tok caches from legacy `v2` FP8 528 B/tok entries).
