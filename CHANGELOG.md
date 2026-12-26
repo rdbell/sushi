@@ -6,6 +6,8 @@ earlier history is mlx-serve's, in that project's changelog.
 
 ## Unreleased
 
+- Mistral 5 Flash fills G17 attention index tiles for wide prefill above 524,288 tokens.
+
 - MTP can skip rejected draft steps on Mistral 5 Flash when a flat residual previously forced the whole chain to run.
 - Mistral 5 Flash on two G17 ranks can reuse the target sampler's position keys when proposing
   tokens for unseeded requests at the default sampling settings. The full model still verifies every proposal.
