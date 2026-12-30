@@ -23,6 +23,7 @@ earlier history is mlx-serve's, in that project's changelog.
 - Bento supports optional FP32 WAVA and beam search for PAIR1 W18, with unchanged defaults for v2 and v3.
 - Bento speeds up dense PAIR1 W18 encoding by sharing a lookup table across tiles and keeping the same packed output.
 - Bento and Sushi now support `pair1-w18-v3` for routed experts from K2 through K5, including mixed rates.
+- MTP can skip rejected draft steps on Mistral 5 Flash when a flat residual previously forced the whole chain to run.
 
 - `bento quant --codebook pair1` now covers K1 to K5 and selects W18 from K3, while `verify` and `dequant` still read v1 tensors.
 - **STQ routed MoE prefill on M5 Max (`#1481`, `@Cuteshy`)**: sparse routed experts stay on lossless F16/bf16 (pair-major always, pack-order below 32 tokens/expert), with routed INT8 only at or above that floor.
